@@ -4,8 +4,6 @@
 
 [AgenticQueryFlow](https://github.com/meisamgh/AgenticQueryFlow) is an open-source conversational analytics application for supported SQL data sources and analytical warehouses. Ask questions in natural language, inspect the generated read-only SQL and its results, refine analyses through follow-up conversations, and create charts or dashboards from validated data.
 
-[**Architecture details**](docs/V6_4_PROGRESS.md) · [**Connection guide**](docs/EXTERNAL_DATABASES.md)
-
 ## Demo video
 
 https://github.com/user-attachments/assets/cea65003-e31e-4846-a532-904ffcb6e25f
@@ -28,7 +26,7 @@ https://github.com/user-attachments/assets/cea65003-e31e-4846-a532-904ffcb6e25f
 - **Ask and refine questions.** A LangGraph assistant selects governed tools, maintains conversation context, and supports follow-ups, corrections, explanations, and investigations.
 - **Generate grounded SQL.** Hybrid schema retrieval combines BM25, embeddings, value matching, and optional reranking with business glossary definitions and verified metadata.
 - **Use governed business metrics.** An approved semantic catalog can ground formulas, dependencies, filters, and join relationships. NetworkX graph grounding is enabled by default and expands relevant relationships without another LLM call.
-- **Use KPI-first grounding.** Enabled by default, it resolves approved aliases, pins metric dependencies before retrieval, and checks mandatory joins. [Configuration, example and measured limits](docs/SEMANTIC_GRAPH.md#kpi-first-grounding-default-on).
+- **Use KPI-first grounding.** Enabled by default, it resolves approved aliases, pins metric dependencies before retrieval, and checks mandatory joins.
 - **Inspect safe query execution.** SQLGlot checks, source/table allowlists, row limits, timeouts, and request budgets constrain generated queries.
 - **Recover with evidence.** A bounded Recovery Agent investigates detected failures, empty results, unexpected NULLs, and explicit correctness reviews. An optional *local* ontology lookup provides approved semantic evidence; it is not an external ontology service.
 - **Explore interactive charts.** Chart proposals are validated against complete accepted results. Plotly renders charts, with an ECharts fallback. Chart-only changes can reuse existing results without regenerating SQL.
@@ -81,8 +79,6 @@ The assistant never treats a successful SQL execution as proof that a business d
 
 **Result-aware visualization.** The assistant proposes chart encodings; the deterministic plotting service validates accepted columns, rows, completeness and result identity, using local recommendations when needed. No separate plotting-model fallback runs.
 
-See [graph design and limitations](docs/SEMANTIC_GRAPH.md), [Phase 0 evaluation](docs/SEMANTIC_GRAPH_PHASE0.md), [dashboard workflow](docs/AUTONOMOUS_DASHBOARDS.md), and [Dashboard Studio](docs/DASHBOARD_STUDIO.md).
-
 ## Quick start
 
 Requires **Python 3.12+** and [uv](https://docs.astral.sh/uv/).
@@ -107,8 +103,6 @@ uv run uvicorn semantic_text2sql.api:app --host 127.0.0.1 --port 8001 --env-file
 ```
 
 Open [http://127.0.0.1:8001](http://127.0.0.1:8001). Available API documentation is at [`/docs`](http://127.0.0.1:8001/docs).
-
-For other supported connectors, optional drivers, access restrictions, and setup examples, see the [data-source connection guide](docs/EXTERNAL_DATABASES.md).
 
 ## Configuration
 
@@ -140,15 +134,6 @@ git diff --check
 
 These checks cover software behavior, including scripted integrations. They **do not** establish live connectivity, end-to-end business-semantic correctness, or production readiness. Graph-on accuracy and independent business-rule validation still require evaluation on the target workload.
 
-## Project status and documentation
+## Project status
 
 AgenticQueryFlow is intended for **controlled analytics pilots** with reviewed business definitions and governed access. Shared or public deployment requires production-grade identity, session ownership, authorization, and operational controls. External dashboard sharing is not enabled.
-
-- [Implementation status and remaining requirements](docs/V6_4_PROGRESS.md)
-- [V6.4 acceptance matrix](docs/V6_4_MATRIX.md)
-- [Data-source setup](docs/EXTERNAL_DATABASES.md)
-- [Offline semantic graph](docs/SEMANTIC_GRAPH.md)
-- [Graph evaluation and known limitations](docs/SEMANTIC_GRAPH_PHASE0.md)
-- [Dashboard architecture](docs/AUTONOMOUS_DASHBOARDS.md)
-- [Dashboard Studio](docs/DASHBOARD_STUDIO.md)
-- [Performance notes](docs/PERFORMANCE.md)
