@@ -743,6 +743,12 @@ class ConversationalAnalyticsAgent:
             latest = await journal.latest(run_id)
             if latest and latest.get("schema_version") != 1:
                 return self._failure("This workflow checkpoint uses an unsupported version.")
+            try:
+                self._budget = await journal.budget(
+                    run_id, request.session_id, self._budget, allow_create=not latest,
+                )
+            except RequestBudgetExceeded as exc:
+                return self._failure(str(exc))
             if latest.get("status") == "READY" and latest.get("ready_decision"):
                 decision = AgentDecision.model_validate_json(latest["ready_decision"])
                 if (decision.action != "CALL_TOOL" or decision.tool != "ask_data"
@@ -1225,6 +1231,7 @@ class ConversationalAnalyticsAgent:
                 call = completer.complete_detailed(model, request_prompt)
             try:
                 raw, usage = await self._budget.wait(call, kind="model")
+                await self._budget.record_tokens(usage.input_tokens, usage.output_tokens)
             except (StructuredOutputFallbackRequired, StructuredOutputUnsupported):
                 ledger.append(self._model_entry(
                     provider, model, TokenUsage(), succeeded=False,
@@ -1242,6 +1249,7 @@ class ConversationalAnalyticsAgent:
                     raw, usage = await self._budget.wait(
                         fallback_call, kind="model"
                     )
+                    await self._budget.record_tokens(usage.input_tokens, usage.output_tokens)
                 except Exception as exc:
                     failed_usage = getattr(exc, "usage", TokenUsage())
                     usage_total = self._sum_usage(usage_total, failed_usage)
@@ -1816,14 +1824,28 @@ class ConversationalAnalyticsAgent:
                 f"Set TEXT2SQL_ASSISTANT_PROVIDER to one of: {available}."
             )
         completer = self.completers[provider]
-        if (os.getenv("TEXT2SQL_CREW_ADVISORY_ENABLED") == "true" and state.steps == 0
-                and re.search(r"\b(compare|year.over.year|cohort|rolling|attribution)\b",
-                              self._request.message, re.I)
-                and self._budget.max_model_calls - self._budget.model_calls >= 5):
+        crew_mode = os.getenv("TEXT2SQL_CREW_MODE") or (
+            "sequential" if os.getenv("TEXT2SQL_CREW_ADVISORY_ENABLED") == "true" else "disabled"
+        )
+        hierarchical = crew_mode in {"hierarchical", "adaptive", "always"}
+        complex_request = bool(re.search(
+            r"\b(compare|year.over.year|cohort|rolling|attribution)\b", self._request.message, re.I,
+        ))
+        if (crew_mode in {"sequential", "hierarchical", "adaptive", "always"}
+                and state.steps == 0 and (complex_request or crew_mode == "always")
+                and (not hierarchical or self._budget.durable_reserve is not None)
+                and self._budget.max_model_calls - self._budget.model_calls
+                >= (7 if hierarchical else 5)):
             from semantic_text2sql.crew_advisory import consult
+
+            async def record_crew_event(event: dict[str, Any]) -> None:
+                if self.workflow_journal and self._durable_id:
+                    await self.workflow_journal.record_delegation(self._durable_id, event)
 
             advice, crew_usage, crew_ledger = await consult(
                 self._request.message, completer, provider, model, self._budget,
+                hierarchical=hierarchical,
+                record_event=record_crew_event if hierarchical else None,
             )
             state = state.model_copy(update={
                 "usage": self._sum_usage(state.usage, crew_usage),

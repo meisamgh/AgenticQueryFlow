@@ -617,7 +617,7 @@ class RecoveryCoordinator:
                     arguments_for_call = (model, prompt)
                     call_signature.bind(*arguments_for_call)
                 if budget is not None:
-                    budget.claim("model")
+                    await budget.reserve("model")
                 attempted_model_calls += 1
                 call_started = perf_counter()
                 call_status: Literal["FAILED", "SUCCEEDED", "CANCELLED"] = "FAILED"
@@ -631,6 +631,10 @@ class RecoveryCoordinator:
                         )),
                     )
                     call_usage = usage if isinstance(usage, TokenUsage) else TokenUsage()
+                    if budget is not None:
+                        await budget.record_tokens(
+                            call_usage.input_tokens, call_usage.output_tokens,
+                        )
                     call_status = "SUCCEEDED"
                 except ModelError as exc:
                     call_usage = exc.usage

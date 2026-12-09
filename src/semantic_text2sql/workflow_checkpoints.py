@@ -15,6 +15,9 @@ from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
 
+from semantic_text2sql.durable_budget import SETUP_SQL, load_budget
+from semantic_text2sql.runtime import RequestBudget
+
 type WorkflowStatus = Literal["STARTED", "FINISHED", "FAILED", "CANCELLED", "READY", "IN_FLIGHT"]
 
 
@@ -73,6 +76,10 @@ class WorkflowCheckpoints:
             saver = AsyncPostgresSaver(cast(Any, pool), serde=serde)  # configured with dict_row
             if setup:
                 await saver.setup()
+                async with pool.connection() as conn, conn.transaction():
+                    for statement in SETUP_SQL.split(";"):
+                        if statement.strip():
+                            await conn.execute(statement)
             graph = StateGraph(WorkflowMilestone)
             graph.add_node("record", _record)
             graph.add_edge(START, "record")
@@ -115,6 +122,22 @@ class WorkflowCheckpoints:
             raise RuntimeError("Checkpoint pool is not open")
         snapshot = await self._graph.aget_state({"configurable": {"thread_id": run_id}})
         return dict(snapshot.values)
+
+    async def record_delegation(self, run_id: str, event: dict[str, Any]) -> None:
+        from psycopg.types.json import Jsonb
+
+        async with self._pool.connection() as conn:
+            await conn.execute("""
+                INSERT INTO queryflow_delegation_event (event_id, run_id, event)
+                VALUES (%s, %s, %s) ON CONFLICT (event_id) DO NOTHING
+            """, (event["message_id"], run_id, Jsonb(event)))
+
+    async def budget(
+        self, run_id: str, session_id: str, initial: RequestBudget, *, allow_create: bool,
+    ) -> RequestBudget:
+        return await asyncio.to_thread(
+            load_budget, self._dsn, run_id, session_id, initial, allow_create=allow_create,
+        )
 
     async def record(
         self, run_id: str,

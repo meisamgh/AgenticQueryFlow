@@ -379,6 +379,8 @@ class TextToSQLAgent:
             if progress:
                 progress("generation")
             try:
+                if budget is not None and number > 1:
+                    await budget.reserve("repair")
                 model_operation = self.model.generate(
                     model=request.model,
                     provider=request.provider,
@@ -400,6 +402,8 @@ class TextToSQLAgent:
                 )
                 raw_sql, latency = generated[:2]
                 usage = generated[2] if len(generated) == 3 else TokenUsage()
+                if budget is not None:
+                    await budget.record_tokens(usage.input_tokens, usage.output_tokens)
             except ModelError as error:
                 model_failed = True
                 model_error_detail = str(error)[:500]

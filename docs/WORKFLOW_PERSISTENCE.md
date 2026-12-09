@@ -34,6 +34,13 @@ startup requires a reachable configured database.
 
 ## Resume a fresh analysis before tool execution
 
+Rerun the explicit `setup` command when upgrading; it creates the execution
+budget table. Durable runs now restore their original deadline and model/DB
+limits and counts. PostgreSQL commits each reservation before the external
+call starts, including reservations from worker threads. A reserved but
+interrupted call counts conservatively. Older checkpoints without a budget
+row cannot resume. Ordinary non-durable requests keep their in-memory budget.
+
 Set `TEXT2SQL_WORKFLOW_KEY` to a persistent random 32-byte secret encoded as
 64 hex characters. On a fresh session, send a random 64-hex-character
 `workflow_key` in the chat request. To recover, resend the identical request
@@ -70,7 +77,52 @@ and no independent LLM judge. It does not measure PostgreSQL checkpoints or
 CrewAI. Use identical frozen fixtures and providers with interleaved runs for
 the requested A–E comparison.
 
-Hierarchical delegation, post-tool workflow replay, automatic retention,
-authenticated tenant authorization, trace exports and the A–E comparison
-remain unimplemented. CrewAI was exercised with a scripted provider; no live
-provider accuracy, latency or cost improvement is claimed.
+Post-tool workflow replay, automatic retention, authenticated tenant
+authorization, trace exports and comparative evaluation remain unimplemented.
+
+## Experimental hierarchical review
+
+Rerun the PostgreSQL `setup` command to add collaboration counters and the
+event table. Set `TEXT2SQL_CREW_MODE=hierarchical` and use a durable fresh
+analysis request. `adaptive` currently uses the same complexity-word signal,
+not evidence-based activation. `always` bypasses that signal but still requires
+durable admission and budget headroom. `recovery_only` is not implemented.
+Rollback: set `TEXT2SQL_CREW_MODE=disabled`; no data or schema rollback required.
+
+```text
+LangGraph Reason -> budget admission -> CrewAI Manager
+                                         | ask or delegate (depth 1)
+                                         v
+                            Selected specialist -> advisory response
+                                         |
+                      redacted event -> PostgreSQL
+                                         v
+LangGraph decision -> existing governed SQL tool -> validation -> execution
+```
+
+The manager can select Business Analyst, Schema Expert, SQL Generator (strategy
+advice only), or SQL Critic. Workers cannot delegate onward, and exact normalized
+duplicate objectives for the same recipient are rejected. PostgreSQL caps
+collaboration starts and delegations at two each per durable run; the crew has
+a five-model-call cap and a wall-clock timeout. Only event IDs, roles, interaction
+type, outcome and duration are stored, not prompt or response content.
+
+| Capability | Evidence | Remaining limitation |
+| --- | --- | --- |
+| Actual CrewAI hierarchy | Real optional package, scripted manager selected and asked Schema Expert; one tool interaction, three model calls | No live-provider test |
+| Shared budget | Hierarchy refuses an in-memory-only budget; integration verifies reservation order | No dollar cap or complete token limits |
+| Collaboration timeline | Redacted delegation metadata in call ledger and PostgreSQL | No public timeline, no external trace export |
+| Analytical evidence and recovery | Crew returns advisory notes only; existing SQL validation unchanged | No specialist schema lookup, SQL revision loop, or Recovery Coordinator integration |
+| Evaluation | No A–F benchmark run | No correctness, cost or latency advantage established; default stays disabled |
+
+## Verification matrix — cumulative budget increment
+
+| Requirement | Evidence or limitation |
+| --- | --- |
+| Durable model and DB call reservations | PostgreSQL conditional UPDATE commits before external admission. Tests cover a committed model reservation followed by abrupt subprocess exit, and concurrent contenders for the last model slot. |
+| Original deadline and limits | Integration test supplies larger retry limits, confirms the original limits are restored, then expires the stored deadline and verifies both reservation and reload are denied. |
+| Storage failure | Regression test verifies an unavailable reservation does not start the external coroutine. |
+| Budget telemetry beyond calls | Known tokens from completed assistant, SQL, recovery and CrewAI responses and started SQL repair attempts are recorded. Usage unavailable after an interrupted provider call is not inferred. Delegation, iteration and cost counters are not yet persisted. |
+| Multi-stage recovery | Unchanged: pre-tool decision only. Application process crash-to-resume across SQL stages is not verified. |
+| Hierarchical CrewAI and authenticated tenancy | Not implemented. Session-hash budget scoping is not authentication. |
+| Comparative benchmark | Not run. |

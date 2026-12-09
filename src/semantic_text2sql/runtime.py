@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -25,6 +25,22 @@ class RequestBudget:
     started_at: float = field(default_factory=monotonic)
     model_calls: int = 0
     database_calls: int = 0
+    durable_reserve: Callable[[str], None] | None = field(default=None, repr=False)
+    durable_record: Callable[[int | None, int | None], None] | None = field(
+        default=None, repr=False,
+    )
+
+    async def record_tokens(self, input_tokens: int | None, output_tokens: int | None) -> None:
+        if self.durable_record and (input_tokens is not None or output_tokens is not None):
+            await asyncio.to_thread(self.durable_record, input_tokens, output_tokens)
+
+    async def reserve(self, kind: str) -> None:
+        if self.durable_reserve and kind in {
+            "model", "database", "repair", "delegation", "collaboration",
+        }:
+            await asyncio.to_thread(self.claim, kind)
+        else:
+            self.claim(kind)
     _lock: Lock = field(default_factory=Lock, repr=False)
 
     def remaining(self) -> float:
@@ -42,8 +58,8 @@ class RequestBudget:
 
     async def wait(self, operation: Awaitable[T], *, kind: str) -> T:
         try:
-            self.claim(kind)
-        except RequestBudgetExceeded:
+            await self.reserve(kind)
+        except (RequestBudgetExceeded, asyncio.CancelledError):
             _close_unstarted(operation)
             raise
         remaining = self.remaining()
@@ -68,11 +84,17 @@ class RequestBudget:
                     raise RequestBudgetExceeded("The specialist model-call cap was exhausted.")
                 if self.model_calls >= self.max_model_calls:
                     raise RequestBudgetExceeded("The request model-call budget was exhausted.")
+                if self.durable_reserve:
+                    self.durable_reserve(kind)
                 self.model_calls += 1
             elif kind == "database":
                 if self.database_calls >= self.max_database_calls:
                     raise RequestBudgetExceeded("The request database-call budget was exhausted.")
+                if self.durable_reserve:
+                    self.durable_reserve(kind)
                 self.database_calls += 1
+            elif kind in {"repair", "delegation", "collaboration"} and self.durable_reserve:
+                self.durable_reserve(kind)
 
 
 def _close_unstarted(operation: Awaitable[object]) -> None:
