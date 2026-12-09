@@ -2667,6 +2667,13 @@ def create_app(
                             "source_result_id": w.result_id}
                            for w in spec.widgets]}
 
+    from semantic_text2sql.workflow_checkpoints import WorkflowCheckpoints
+
+    workflow_journal = WorkflowCheckpoints.from_environment()
+    if workflow_journal is not None:
+        app.router.add_event_handler("startup", workflow_journal.open)
+        app.router.add_event_handler("shutdown", workflow_journal.close)
+
     conversational_agent = ConversationalAnalyticsAgent(
         bridge=bridge,
         completers=turn_completers,
@@ -2679,6 +2686,8 @@ def create_app(
         history_refresher=refresh_assistant_history,
         dashboard_handler=assistant_dashboard_handler,
         dashboard_inspector=dashboard_summary,
+        workflow_recorder=workflow_journal.record if workflow_journal is not None else None,
+        workflow_journal=workflow_journal,
     )
 
     async def edit_saved_dashboard(saved: SavedDashboard, message: str) -> ChatResponse:
