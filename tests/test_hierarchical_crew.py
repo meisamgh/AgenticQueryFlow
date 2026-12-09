@@ -72,7 +72,10 @@ def test_real_crew_manager_asks_one_selected_specialist(monkeypatch: Any) -> Non
 
 
 @pytest.mark.parametrize("durable", [False, True])
-def test_http_crew_repairs_candidate(tmp_path: Any, monkeypatch: Any, durable: bool) -> None:
+@pytest.mark.parametrize("scenario", ["metric", "mapping", "invalid_repair", "absent", "simple"])
+def test_http_crew_repairs_candidate(
+    tmp_path: Any, monkeypatch: Any, durable: bool, scenario: str, registry: Any,
+) -> None:
     dsn = os.getenv("TEXT2SQL_TEST_WORKFLOW_POSTGRES_DSN")
     if os.getenv("TEXT2SQL_TEST_REAL_CREW") != "true" or (durable and not dsn):
         pytest.skip("Requires real CrewAI; durable case also requires PostgreSQL")
@@ -82,16 +85,34 @@ def test_http_crew_repairs_candidate(tmp_path: Any, monkeypatch: Any, durable: b
 
     from semantic_text2sql.workflow_checkpoints import WorkflowCheckpoints
 
-    registry, catalog = fixture(tmp_path)
     catalog_dir = tmp_path / "catalog"
     catalog_dir.mkdir()
-    (catalog_dir / "shop.json").write_text(catalog.model_dump_json())
-    question = "What is the net revenue?"
+    glossary_dir = tmp_path / "glossaries"
+    glossary_dir.mkdir()
+    if scenario == "metric":
+        metric_dir = tmp_path / "metric"
+        metric_dir.mkdir()
+        registry, catalog = fixture(metric_dir)
+        (catalog_dir / "shop.json").write_text(catalog.model_dump_json())
+        question = "What is the net revenue?"
+    elif scenario in {"mapping", "invalid_repair", "absent"}:
+        import sqlite3
+
+        with sqlite3.connect(tmp_path / "shop" / "shop.sqlite") as db:
+            db.execute("UPDATE customers SET country = 'DE' WHERE country = 'Germany'")
+        (glossary_dir / "shop.json").write_text(json.dumps({
+            "db_id": "shop", "version": "1", "source": "test", "precedence": ["question"],
+            "terms": [{"term": "country", "definition": "Residence country",
+                       "columns": ["customers.country"], "value_aliases": {"Germany": "DE"}}],
+        }))
+        question = "List customers in " + ("Spain" if scenario == "absent" else "Germany")
+    else:
+        question = "Count customers"
     for key, value in {
         "TEXT2SQL_DATABASE_ROOT": str(registry.root),
         "TEXT2SQL_SEMANTIC_CATALOG_ROOT": str(catalog_dir),
         "TEXT2SQL_PROFILE_ROOT": str(tmp_path / "profiles"),
-        "TEXT2SQL_GLOSSARY_ROOT": str(tmp_path / "glossaries"),
+        "TEXT2SQL_GLOSSARY_ROOT": str(glossary_dir),
         "TEXT2SQL_CONVERSATIONAL_AGENT_ENABLED": "true",
         "TEXT2SQL_CREW_RECOVERY_ENABLED": "true",
         "TEXT2SQL_EMBEDDING_PRELOAD": "false", "TEXT2SQL_ASSISTANT_PROVIDER": "agentrouter",
@@ -120,7 +141,18 @@ def test_http_crew_repairs_candidate(tmp_path: Any, monkeypatch: Any, durable: b
 
     class Generator:
         async def generate(self, **kwargs: Any) -> tuple[str, int]:
-            if not generated:
+            if scenario in {"mapping", "invalid_repair", "absent"}:
+                value = "Germany" if not generated else "DE"
+                if generated:
+                    assert "verified literal-only filter correction" in kwargs["evidence"]
+                sql = f"SELECT name FROM customers WHERE country = '{value}'"
+                if scenario == "absent":
+                    sql = "SELECT name FROM customers WHERE country = 'Spain'"
+                if scenario == "invalid_repair" and generated:
+                    sql = "SELECT name FROM customers"
+            elif scenario == "simple":
+                sql = "SELECT COUNT(*) AS n FROM customers"
+            elif not generated:
                 sql = "SELECT SUM(amount) AS n FROM orders WHERE status = 'complete'"
             else:
                 assert "Subtract approved refunds" in kwargs["feedback"]
@@ -133,6 +165,11 @@ def test_http_crew_repairs_candidate(tmp_path: Any, monkeypatch: Any, durable: b
         crew_calls = 0
 
         async def complete_structured(self, *args: Any) -> tuple[str, TokenUsage]:
+            if scenario == "invalid_repair" and len(generated) == 2:
+                return json.dumps({
+                    "action": "ANSWER", "intent": "NEW_QUERY",
+                    "answer": "The filter repair could not be verified.",
+                }), TokenUsage()
             return json.dumps({
                 "action": "CALL_TOOL", "intent": "NEW_QUERY", "tool": "ask_data",
                 "tool_arguments": {"objective": question, "operation": "NEW_QUERY"},
@@ -141,6 +178,22 @@ def test_http_crew_repairs_candidate(tmp_path: Any, monkeypatch: Any, durable: b
 
         async def complete_detailed(self, model: str, prompt: str) -> tuple[str, TokenUsage]:
             self.crew_calls += 1
+            if scenario in {"mapping", "invalid_repair"}:
+                if self.crew_calls == 1:
+                    return (
+                        "Thought: Check the documented representation.\n"
+                        "Action: Ask question to coworker\n"
+                        'Action Input: {"coworker":"Data Expert","question":"Verify mapping",'
+                        '"context":"customers.country Germany"}'
+                    ), TokenUsage()
+                if self.crew_calls == 2:
+                    return (
+                        "Thought: Verify live.\nAction: Resolve filter value\n"
+                        'Action Input: {"table":"customers","column":"country","value":"Germany"}'
+                    ), TokenUsage()
+                if self.crew_calls == 3:
+                    assert "canonical_value_exists" in prompt
+                return 'Final Answer: {"checks":[]}', TokenUsage()
             if self.crew_calls == 1:
                 assert "SUM(amount)" in prompt
                 return (
@@ -168,6 +221,28 @@ def test_http_crew_repairs_candidate(tmp_path: Any, monkeypatch: Any, durable: b
         })
     assert response.status_code == 200
     body = response.json()
+    if scenario == "simple":
+        assert body["generation"]["rows"] == [[2]]
+        assert assistant.crew_calls == 0
+        return
+    if scenario == "mapping":
+        assert body["generation"] and body["generation"]["rows"] == [["Anna"]], body["message"]
+        assert len(generated) == 2 and generated[0] in executed
+        assert body["generation"]["recovery"]["diagnosis_code"] == "VERIFIED_FILTER_MAPPING"
+        assert assistant.crew_calls == 4
+        return
+    if scenario == "invalid_repair":
+        assert body["generation"] and not body["generation"]["accepted"], body["message"]
+        assert len(generated) == 2 and generated[1] not in executed
+        assert body["generation"]["attempts"][-1]["validation"]["code"] == (
+            "UNVERIFIED_FILTER_REPAIR"
+        )
+        return
+    if scenario == "absent":
+        assert body["generation"]["accepted"] and body["generation"]["rows"] == []
+        assert assistant.crew_calls == 0 and len(generated) == 1
+        assert "Spain" in body["generation"]["sql"]
+        return
     expected = original_execute(registry, "shop", generated[-1], max_rows=10)[1]
     assert body["generation"] and body["generation"]["rows"] == expected, body["message"]
     assert len(generated) == 2 and generated[0] not in executed

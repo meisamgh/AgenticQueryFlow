@@ -16,9 +16,16 @@ from langgraph.graph import END, START, StateGraph
 from sqlglot import exp, parse_one
 from sqlglot.errors import SqlglotError
 
-from semantic_text2sql.crew_evidence import active_evidence_reviewer, build_review_packet
+from semantic_text2sql.crew_evidence import (
+    SpecialistEvidence,
+    SpecialistTool,
+    active_evidence_reviewer,
+    active_specialist_tool,
+    build_review_packet,
+)
 from semantic_text2sql.database import DatabaseRegistry
 from semantic_text2sql.dialects import DatabaseDialect
+from semantic_text2sql.glossary import BusinessGlossary
 from semantic_text2sql.llm import ModelError
 from semantic_text2sql.models import (
     ApprovedMetricDefinition,
@@ -35,6 +42,7 @@ from semantic_text2sql.models import (
 )
 from semantic_text2sql.ontology import OntologyAdapter, configured_local_ontology
 from semantic_text2sql.postgres import PostgresRegistry
+from semantic_text2sql.resources import run_diagnostic
 from semantic_text2sql.runtime import RequestBudget, RequestBudgetExceeded
 from semantic_text2sql.semantic_catalog import schema_fingerprint
 from semantic_text2sql.validator import validate_sql, validate_sql_semantics
@@ -42,7 +50,6 @@ from semantic_text2sql.validator import validate_sql, validate_sql_semantics
 MAX_RECOVERY_TOOL_CALLS = 3
 MAX_RECOVERY_MODEL_CALLS = 4
 
-from semantic_text2sql.resources import run_diagnostic
 
 async def review_unresolved_recovery(
     *, question: str, candidate: str, dialect: DatabaseDialect,
@@ -50,6 +57,7 @@ async def review_unresolved_recovery(
     contract: dict[str, Any], findings: list[SemanticFinding],
     stage: str, diagnostics: list[dict[str, Any]] | None = None,
     timeout: float | None = None,
+    specialist_tool: SpecialistTool | None = None,
 ) -> tuple[list[str], list[CallLedgerEntry]]:
     """Single advisory handoff; callers retain the existing recovery decision policy."""
     reviewer = active_evidence_reviewer.get()
@@ -62,10 +70,13 @@ async def review_unresolved_recovery(
     )
     if packet is None:
         return [], []
+    token = active_specialist_tool.set(specialist_tool)
     try:
         return await asyncio.wait_for(reviewer(packet), timeout=timeout)
     except TimeoutError:
         return [], []
+    finally:
+        active_specialist_tool.reset(token)
 
 
 class RecoveryState(TypedDict):
@@ -82,6 +93,54 @@ class RecoveryState(TypedDict):
     evidence: list[str]
     tool_calls: list[dict[str, str]]
     requires_human_review: bool
+
+
+def _verified_alias_candidate(
+    candidate: str, dialect: DatabaseDialect, question: str, glossary: BusinessGlossary | None,
+    table: str, column: str, value: str,
+) -> tuple[str, str] | None:
+    if not glossary or not value or len(value) > 160:
+        return None
+    if not re.search(rf"(?<!\w){re.escape(value)}(?!\w)", question, re.I):
+        return None
+    options = {canonical for term in glossary.terms if f"{table}.{column}" in term.columns
+               for alias, canonical in term.value_aliases.items() if alias == value}
+    if len(options) != 1:
+        return None
+    replacement = next(iter(options))
+    if replacement == value or len(replacement) > 160:
+        return None
+    try:
+        tree = parse_one(candidate, read=dialect)
+    except SqlglotError:
+        return None
+    if (not isinstance(tree, exp.Select)
+            or any(tree.find(kind) for kind in (exp.Join, exp.CTE, exp.Subquery))):
+        return None
+    tables = list(tree.find_all(exp.Table))
+    where = tree.args.get("where")
+    if (len(tables) != 1 or tables[0].name != table or tables[0].db or tables[0].catalog
+            or not isinstance(where, exp.Where)):
+        return None
+    matches = [
+        predicate.right for predicate in _split_and(where.this)
+        if isinstance(predicate, exp.EQ) and isinstance(predicate.left, exp.Column)
+        and predicate.left.name == column
+        and predicate.left.table in {"", tables[0].alias_or_name}
+        and isinstance(predicate.right, exp.Literal) and predicate.right.is_string
+        and predicate.right.this == value
+    ]
+    if len(matches) != 1:
+        return None
+    matches[0].replace(exp.Literal.string(replacement))
+    return replacement, tree.sql(dialect=dialect)
+
+
+def _specialist_failure_scope(
+    columns: dict[str, set[str]], allowed_tables: list[str],
+) -> dict[str, set[str]]:
+    allowed = {table.casefold() for table in allowed_tables}
+    return {table: fields for table, fields in columns.items() if table.casefold() in allowed}
 
 
 class RecoveryTools:
@@ -210,13 +269,17 @@ class RecoveryTools:
         ]
         return result
 
-    def query_database(self, sql: str, *, allowed_tables: list[str]) -> dict[str, Any]:
+    def query_database(
+        self, sql: str, *, allowed_tables: list[str],
+        allowed_columns: dict[str, set[str]] | None = None, parameters: tuple[Any, ...] = (),
+    ) -> dict[str, Any]:
         """Execute one SQLGlot-checked, allowlisted, bounded read-only SELECT probe."""
         validation = validate_sql(
             sql,
             self.schema,
             dialect=self.schema.dialect,
             allowed_tables={item.casefold() for item in allowed_tables},
+            allowed_columns=allowed_columns,
         )
         if not validation.valid:
             raise ValueError(f"{validation.code}: {validation.message}")
@@ -226,14 +289,52 @@ class RecoveryTools:
             self.budget_exhausted = True
             raise TimeoutError("The recovery database budget is exhausted.")
         self._claim_database_probe()
-        executed_sql = tree.sql(dialect=self.schema.dialect)
+        executed_sql = sql if parameters else tree.sql(dialect=self.schema.dialect)
         columns, rows, truncated = self.database.execute(
             self.db_id,
             executed_sql,
             max_rows=self.max_rows,
             timeout_seconds=min(2.0, remaining),
+            **({"parameters": parameters} if parameters else {}),
         )
         return {"sql": executed_sql, "columns": columns, "rows": rows, "truncated": truncated}
+
+    def specialist_probe(
+        self, table: str, column: str, template: str, value: str = "",
+    ) -> dict[str, Any]:
+        """Only fixed templates, using a single already-authorized physical column."""
+        dialect = self.schema.dialect
+        if dialect not in {"sqlite", "postgres"}:
+            raise ValueError("Specialist probes currently support SQLite and PostgreSQL.")
+        name = exp.to_identifier(column, quoted=True).sql(dialect=dialect)
+        relation = exp.to_identifier(table, quoted=True).sql(dialect=dialect)
+        parameters: tuple[Any, ...] = ()
+        if template in {"exists", "selectivity"}:
+            # Validate the SQLGlot placeholder representation, then use the
+            # driver's bound-parameter style at the executor boundary.
+            placeholder = "%s" if dialect == "postgres" else "?"
+            projection = name if template == "exists" else "COUNT(*)"
+            query = (
+                f"SELECT {projection} FROM {relation} WHERE CAST({name} AS TEXT) = {placeholder}"
+            )
+            if template == "exists":
+                query += " LIMIT 1"
+            parameters = (value,)
+        elif template == "nulls":
+            query = f"SELECT COUNT(*) FROM {relation} WHERE {name} IS NULL"
+        elif template == "range":
+            query = f"SELECT MIN({name}), MAX({name}) FROM {relation}"
+        elif template == "available":
+            query = f"SELECT {name} FROM {relation} WHERE {name} IS NOT NULL LIMIT 1"
+        else:
+            raise ValueError("Unknown diagnostic template.")
+        result = self.query_database(
+            query, allowed_tables=[table], allowed_columns={table: {column}}, parameters=parameters,
+        )
+        rows = result["rows"]
+        if template in {"exists", "available"}:
+            return {"exists": bool(rows)}
+        return {"aggregate": rows[0] if rows else []}
 
     def inspect_values(
         self,
@@ -272,6 +373,123 @@ class RecoveryTools:
             "exact_match": bool(result["rows"]) if normalized_mode == "EXACT" else None,
             **result,
         }
+
+    def scoped_specialist(
+        self, *, question: str, candidate: str, columns: dict[str, set[str]],
+        glossary: BusinessGlossary | None, findings: list[SpecialistEvidence],
+    ) -> SpecialistTool:
+        """Bind tools to a request's verified scope; no model-supplied SQL or datasource."""
+        scope = {
+            table.name: {col.name for col in table.columns
+                         if col.name.casefold() in columns[table.name.casefold()]}
+            for table in self.schema.tables if table.name.casefold() in columns
+        }
+        calls = asyncio.Lock()
+        seen: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+
+        async def invoke(tool: str, args: dict[str, str]) -> SpecialistEvidence:
+            async with calls:
+                key = (tool, tuple(sorted(args.items())))
+                if key in seen or len(seen) >= 3 or self.remaining_seconds() <= 0:
+                    raise ValueError("Specialist evidence limit reached or request repeated.")
+                seen.add(key)
+                return await run_diagnostic(run, tool, args)
+
+        def run(tool: str, args: dict[str, str]) -> SpecialistEvidence:
+            finding: dict[str, Any]
+            table, column = args.get("table", ""), args.get("column", "")
+            if tool in {"definitions", "relationships"}:
+                result = self.query_ontology(
+                    question if tool == "definitions" else "relationship",
+                    allowed_tables=list(scope),
+                )
+                if tool == "definitions":
+                    approved = [
+                        {"id": metric["id"], "formula": metric["formula"],
+                         "catalog_version": result.get("catalog_version"),
+                         "source_relation": metric["source_relation"]}
+                        for metric in result.get("metrics", [])
+                        if metric.get("required_fields")
+                        and all(field.rsplit(".", 1)[-1] in scope.get(
+                            metric["source_relation"], set())
+                            for field in metric["required_fields"])
+                    ]
+                    # Do not expose a free-form formula from a partially authorized relation.
+                    complete = {
+                        item.name for item in self.schema.tables
+                        if {col.name for col in item.columns} <= scope.get(item.name, set())
+                    }
+                    terms = [
+                        {"term": item.term, "definition": item.definition[:500]}
+                        for item in (glossary.terms if glossary else [])
+                        if item.columns and all(
+                            field.rsplit(".", 1)[0] in complete
+                            for field in item.columns
+                        ) and re.search(rf"(?<!\w){re.escape(item.term)}(?!\w)", question, re.I)
+                    ][:4]
+                    finding = {"approved_metrics": approved,
+                               "glossary_terms": terms}
+                else:
+                    finding = {"relationships": [
+                        edge for edge in result.get("relationship_definitions", [])
+                        if edge.get("authoritative")
+                        and edge["facts"].get("child_columns")
+                        and edge["facts"].get("parent_columns")
+                        and set(edge["facts"]["child_columns"]) <= scope.get(
+                            edge["source"].removeprefix("table:"), set())
+                        and set(edge["facts"]["parent_columns"]) <= scope.get(
+                            edge["target"].removeprefix("table:"), set())
+                    ]}
+                finding["snapshot_id"] = result.get("snapshot_id")
+                finding["schema_fingerprint"] = result.get("schema_fingerprint")
+                observation = SpecialistEvidence(
+                    specialist="Business Analyst" if tool == "definitions" else "Schema Expert",
+                    tool=tool, datasource=self.db_id, source="scoped semantic catalog",
+                    finding=finding,
+                )
+                findings.append(observation)
+                return observation
+            if column not in scope.get(table, set()):
+                raise ValueError("Column is outside the verified specialist scope.")
+            if tool == "resolve_filter_value":
+                value = args.get("value", "")
+                mapped = _verified_alias_candidate(candidate, self.schema.dialect, question,
+                                                   glossary, table, column, value)
+                if mapped is None:
+                    raise ValueError("No unambiguous scoped mapping matches the original filter.")
+                replacement, revised_sql = mapped
+                original_exists = self.specialist_probe(table, column, "exists", value)["exists"]
+                exists = (
+                    not original_exists
+                    and self.specialist_probe(table, column, "exists", replacement)["exists"]
+                )
+                finding = {
+                    "canonical_value_exists": exists, "original_value_exists": original_exists,
+                }
+                if exists and not original_exists:
+                    finding["replacement_sql"] = revised_sql
+            else:
+                value = args.get("value", "")
+                if len(value) > 160:
+                    raise ValueError("Diagnostic lookup value exceeds the permitted size.")
+                if tool == "range" and not any(
+                    item["column"] == f"{table}.{column}"
+                    for item in self.inspect_temporal_coverage([table])
+                ):
+                    raise ValueError("Temporal coverage requires a profiled temporal column.")
+                finding = self.specialist_probe(table, column, tool, value)
+            observation = SpecialistEvidence(
+                specialist="Data Expert", tool=tool, datasource=self.db_id,
+                source="bounded live database probe", table=table, column=column, finding=finding,
+            )
+            findings.append(observation)
+            # The revised SQL stays in the server-side policy, not the model or event store.
+            return observation.model_copy(update={"finding": {
+                key: value for key, value in finding.items() if key != "replacement_sql"
+            }})
+
+        return invoke
+
 
     def inspect_profiles(self, tables: list[str]) -> list[dict[str, Any]]:
         if self.profile is None:
@@ -568,6 +786,8 @@ class RecoveryCoordinator:
         model: str | None = None,
         budget: RequestBudget | None = None,
         progress: Callable[[str], None] | None = None,
+        specialist_columns: dict[str, set[str]] | None = None,
+        glossary: BusinessGlossary | None = None,
     ) -> RecoveryTrace:
         """Run one bounded agent with two tools; fall back to deterministic recovery."""
 
@@ -584,29 +804,74 @@ class RecoveryCoordinator:
                 mode=mode,
                 reset_budget=False,
             )
+            scoped_columns = _specialist_failure_scope(specialist_columns or {}, allowed_tables)
             # Only add advisory context after inconclusive diagnostics. Never
             # reinterpret a verified absence or a deterministic diagnosis.
-            if (trace.diagnosis_code or trace.agent_action
+            mapping_gap = (
+                mode in {"ZERO_RESULT", "NULL_RESULT"} and bool(scoped_columns)
+                and trace.diagnosis_code in {"FILTER_NO_MATCH", "FILTER_VALUE_NOT_FOUND"}
+                and glossary is not None
+                and any(
+                    _verified_alias_candidate(
+                        failed_sql, self.tools.schema.dialect, question,
+                        glossary, table, column, alias,
+                    )
+                    for table, columns in scoped_columns.items() for column in columns
+                    for term in glossary.terms if f"{table}.{column}" in term.columns
+                    for alias in term.value_aliases
+                )
+            )
+            if ((trace.diagnosis_code and not mapping_gap) or trace.agent_action
                     or trace.failure_category in {"provider", "safety"}
                     or (mode == "FAILURE" and failure_code != "DATABASE_ERROR")
                     or self.tools.remaining_seconds() <= 0):
                 return trace
+            observations: list[SpecialistEvidence] = []
+            specialist_tool = self.tools.scoped_specialist(
+                question=question, candidate=failed_sql, columns=scoped_columns,
+                glossary=glossary, findings=observations,
+            ) if scoped_columns else None
             notes, ledger = await review_unresolved_recovery(
                 question=question, candidate=failed_sql, dialect=self.tools.schema.dialect,
-                columns={table.name: {col.name for col in table.columns}
-                         for table in self.tools.schema.tables if table.name in allowed_tables},
+                columns=scoped_columns,
                 context={}, contract={}, stage="recovery",
                 diagnostics=[{"tool": tool.tool, "evidence_id": tool.evidence_id}
                              for tool in trace.tool_calls[:8]],
                 timeout=self.tools.remaining_seconds(),
+                specialist_tool=specialist_tool,
                 findings=[SemanticFinding(status="UNRESOLVED", code="RECOVERY_UNRESOLVED",
                                           evidence="Existing diagnostics were inconclusive.")],
             )
+            replacements = {item.finding["replacement_sql"] for item in observations
+                            if item.tool == "resolve_filter_value"
+                            and item.finding.get("canonical_value_exists") is True
+                            and "replacement_sql" in item.finding}
+            update: dict[str, Any] = {}
+            if len(replacements) == 1 and self.tools.remaining_seconds() > 0:
+                update = {
+                    "agent_action": "REPAIR", "diagnosis_code": "VERIFIED_FILTER_MAPPING",
+                    "diagnosis_summary": "A verified representation of the requested value exists.",
+                    "repair_instruction": "Apply the verified literal-only filter correction.",
+                    "repair_applicability": "SUPPORTED", "requires_human_review": False,
+                    "verified_replacement_sql": replacements.pop(),
+                }
             return trace.model_copy(update={
+                **update,
+                "usage": trace.usage.model_copy(update={
+                    "database_probe_count": self.tools.database_probe_count,
+                }),
+                "tool_calls": [*trace.tool_calls, *[
+                    RecoveryToolCall(tool=item.tool, purpose="Investigate a verified scope",
+                                     result_summary=item.source, evidence_id=item.evidence_id)
+                    for item in observations
+                ]][:6],
                 "evidence": [*trace.evidence, *[
+                    f"{item.evidence_id}: {item.tool} ({item.source})"
+                    for item in observations
+                ], *[
                     f"Unverified collaboration advice; do not change requirements: {note}"
                     for note in notes[:5]
-                ]],
+                ]][:20],
                 "call_ledger": [*trace.call_ledger, *ledger][:16],
             })
 

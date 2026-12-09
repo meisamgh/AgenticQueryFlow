@@ -690,6 +690,7 @@ class RecoveryUsage(StrictModel):
 
 
 class RecoveryTrace(StrictModel):
+    verified_replacement_sql: str | None = Field(default=None, exclude=True)
     activated: bool = True
     mode: Literal["FAILURE", "CORRECTNESS", "ZERO_RESULT", "NULL_RESULT", "FILTER"] = "FAILURE"
     failure_code: str
@@ -755,6 +756,7 @@ class VerifiedSchemaSnapshot(StrictModel):
 
 
 class GenerateRequest(StrictModel):
+    _verified_replacement_sql: str | None = PrivateAttr(default=None)
     _catalog_relationships: list[ContextRelationship] = PrivateAttr(default_factory=list)
     _ontology_adapter: OntologyAdapter | None = PrivateAttr(default=None)
     db_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")

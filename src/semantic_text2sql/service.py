@@ -533,6 +533,12 @@ class TextToSQLService:
                 ),
                 allowed_tables=proposed_tables,
                 mode=review_mode,
+                specialist_columns={
+                    table.casefold(): {column.casefold() for column in info.get("columns", {})}
+                    for table, info in (generated.model_context or {}).get("tables", {}).items()
+                    if table in proposed_tables
+                },
+                glossary=self.glossaries.load(db_id),
                 progress=progress,
                 completer=self.agent.model,
                 provider=os.environ.get("TEXT2SQL_RECOVERY_PROVIDER") or provider,
@@ -560,6 +566,8 @@ class TextToSQLService:
                     }
                 )
                 try:
+                    repair_request._verified_replacement_sql = review_trace.verified_replacement_sql
+                    await budget.reserve("repair")
                     repaired = await budget.wait(
                         self.agent.generate(repair_request, progress=progress, budget=budget),
                         kind="work",
