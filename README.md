@@ -76,8 +76,7 @@ The assistant never treats a successful SQL execution as proof that a business d
 **Evidence-triggered CrewAI review.** LangGraph remains the sole orchestrator.
 CrewAI is included in the install; collaboration is disabled by default pending
 comparative evaluation. When enabled it can consult scoped specialists on
-grounding, validation, or recovery findings. It cannot execute SQL. See
-[configuration and verification limits](docs/WORKFLOW_PERSISTENCE.md).
+grounding, validation, or recovery findings. It cannot execute SQL.
 
 **One conversational orchestrator.** The Top-Layer LangGraph assistant delegates SQL generation, result inspection, charting, and dashboard operations to bounded tools. Specialized validation stays outside the LLM.
 
