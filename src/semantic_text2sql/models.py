@@ -785,6 +785,7 @@ class DashboardTarget(StrictModel):
 
 
 class ChatRequest(StrictModel):
+    workflow_key: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     _reset_epoch: int | None = PrivateAttr(default=None)
     _dashboard_snapshot_only: bool = PrivateAttr(default=False)
     _dashboard_sources: dict[str, Any] = PrivateAttr(default_factory=dict)

@@ -926,6 +926,58 @@ def _decision_agent(
     return agent
 
 
+def test_shared_graph_keeps_concurrent_request_context_isolated(
+    registry: Any, tmp_path: Any, monkeypatch: Any,
+) -> None:
+    agent = _decision_agent(registry, tmp_path, ScriptedStructuredCompleter([]), [])
+
+    async def exercise() -> None:
+        both_started = asyncio.Event()
+        sessions: set[str] = set()
+
+        async def reason(runner: Any, state: Any) -> Any:
+            request = runner._request
+            sessions.add(request.session_id)
+            if len(sessions) == 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=2)
+            assert runner.graph is agent.graph
+            assert state.turn_context.session_id == request.session_id
+            return state.model_copy(update={"response": runner._plain(request.message)})
+
+        monkeypatch.setattr(ConversationalAnalyticsAgent, "_reason", reason)
+        first, second = await asyncio.gather(
+            agent.run(ChatRequest(session_id="first", db_id="shop", message="First question")),
+            agent.run(ChatRequest(session_id="second", db_id="shop", message="Second question")),
+        )
+        assert (first.session_id, first.message) == ("first", "First question")
+        assert (second.session_id, second.message) == ("second", "Second question")
+
+    asyncio.run(exercise())
+
+
+def test_workflow_journal_failure_does_not_replace_assistant_answer(
+    registry: Any, tmp_path: Any,
+) -> None:
+    completer = ScriptedStructuredCompleter([json.dumps({
+        "action": "ANSWER", "intent": "DIRECT_ANSWER", "answer": "Hello.",
+    })])
+    agent = _decision_agent(registry, tmp_path, completer, [])
+    entries: list[tuple[str, str]] = []
+
+    async def record(run_id: str, status: str) -> None:
+        entries.append((run_id, status))
+        raise RuntimeError("Storage unavailable")
+
+    agent.workflow_recorder = record
+    response = asyncio.run(agent.run(ChatRequest(
+        session_id="session", db_id="shop", message="Hello",
+    )))
+    assert response.message == "Hello."
+    assert [status for _, status in entries] == ["STARTED", "FINISHED"]
+    assert entries[0][0] == entries[1][0] != "session"
+
+
 def test_structured_schema_enumerates_every_allowed_value() -> None:
     """The schema carries every action/intent/tool value and concrete examples."""
     action_spec = AGENT_DECISION_SCHEMA["properties"]["action"]
