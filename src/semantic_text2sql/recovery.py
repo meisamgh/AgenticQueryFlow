@@ -42,6 +42,7 @@ from semantic_text2sql.validator import validate_sql, validate_sql_semantics
 MAX_RECOVERY_TOOL_CALLS = 3
 MAX_RECOVERY_MODEL_CALLS = 4
 
+from semantic_text2sql.resources import run_diagnostic
 
 async def review_unresolved_recovery(
     *, question: str, candidate: str, dialect: DatabaseDialect,
@@ -573,7 +574,7 @@ class RecoveryCoordinator:
         async def fallback() -> RecoveryTrace:
             if progress:
                 progress("recovery_checks")
-            trace = await asyncio.to_thread(
+            trace = await run_diagnostic(
                 self.investigate,
                 question=question,
                 failed_sql=failed_sql,
@@ -825,7 +826,7 @@ class RecoveryCoordinator:
                 elif tool == "inspect_values":
                     if progress:
                         progress("recovery_values")
-                    result = await asyncio.to_thread(
+                    result = await run_diagnostic(
                         self.tools.inspect_values,
                         str(arguments.get("table") or ""),
                         str(arguments.get("column") or ""),
@@ -836,13 +837,13 @@ class RecoveryCoordinator:
                 elif tool == "query_database":
                     if progress:
                         progress("recovery_probe")
-                    result = await asyncio.to_thread(
+                    result = await run_diagnostic(
                         self.tools.query_database,
                         str(arguments.get("sql") or ""),
                         allowed_tables=allowed_tables,
                     )
                 elif tool == "query_ontology" and ontology_recovery_allowed(failure_code):
-                    result = await asyncio.wait_for(asyncio.to_thread(
+                    result = await asyncio.wait_for(run_diagnostic(
                         self.tools.query_ontology, str(arguments.get("query") or question),
                         allowed_tables=allowed_tables),
                         timeout=max(.01, self.tools.remaining_seconds()))

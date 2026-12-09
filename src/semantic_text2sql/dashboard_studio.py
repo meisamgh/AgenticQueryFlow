@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import sqlite3
 from collections.abc import Awaitable, Callable
@@ -26,6 +25,7 @@ from semantic_text2sql.dashboard_store import (
     SavedDashboard,
 )
 from semantic_text2sql.models import ChatResponse, StrictModel
+from semantic_text2sql.resources import run_blocking
 from semantic_text2sql.result_cache import RecentResult
 
 T = TypeVar("T")
@@ -149,7 +149,7 @@ def studio_router(
             raise HTTPException(404, "The validated dashboard source is unavailable.")
         if spec.revision_id != body.design_revision_id:
             raise HTTPException(409, "The design changed; reopen it before saving.")
-        return await asyncio.to_thread(
+        return await run_blocking(
             checked,
             lambda: db.create(
                 principal,
@@ -190,7 +190,7 @@ def studio_router(
         identity: str, body: StudioEdit, request: Request, response: Response
     ) -> dict[str, Any]:
         db, principal = access(request, response)
-        current = await asyncio.to_thread(checked, lambda: db.open(principal, identity))
+        current = await run_blocking(checked, lambda: db.open(principal, identity))
         if current.permission == "viewer":
             raise HTTPException(403, "This dashboard is read-only for your account.")
         if current.version != body.expected_version:
@@ -237,9 +237,9 @@ def studio_router(
                 ),
             )
         )
-        await asyncio.to_thread(checked, document.verify)
+        await run_blocking(checked, document.verify)
         # Re-check authorization/version after the model awaited; no stale previews.
-        latest = await asyncio.to_thread(checked, lambda: db.open(principal, identity))
+        latest = await run_blocking(checked, lambda: db.open(principal, identity))
         if latest.permission == "viewer":
             raise HTTPException(403, "You no longer have permission to edit this dashboard.")
         if latest.version != current.version:

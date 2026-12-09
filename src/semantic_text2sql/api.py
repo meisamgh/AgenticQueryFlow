@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
@@ -121,12 +123,22 @@ from semantic_text2sql.profiling import ProfileStore
 from semantic_text2sql.provider_registry import configured_model_options, supports_model
 from semantic_text2sql.recovery_events import recovery_events
 from semantic_text2sql.remote_databases import RemoteDatabaseRegistry
+from semantic_text2sql.resources import (
+    AppResources,
+    ResourceCapacityError,
+    ResourceScopeMiddleware,
+    ResourceSettings,
+    run_blocking,
+    use_resources,
+)
 from semantic_text2sql.result_cache import RecentResult
 from semantic_text2sql.run_history import RunHistoryStore, RunRecord, build_run_record
 from semantic_text2sql.runtime import (
     RequestBudget,
     RequestBudgetExceeded,
     active_request_budget,
+    remaining_timeout,
+    use_turn_deadline,
 )
 from semantic_text2sql.semantic_catalog import SemanticCatalogStore, compose_document
 from semantic_text2sql.semantic_catalog_validation import (
@@ -205,7 +217,15 @@ def create_app(
     voice_transcriber: QwenVoiceTranscriber | GroqVoiceTranscriber | None = None,
     run_history: RunHistoryStore | None = None,
     crew_completers: dict[str, Any] | None = None,
+    resources: AppResources | None = None,
 ) -> FastAPI:
+    resources = resources or AppResources(ResourceSettings.from_environment())
+    settings = resources.settings
+    accepting_jobs = True
+    active_turns = 0
+    reserved_jobs = 0
+    turn_slots = asyncio.BoundedSemaphore(settings.active_jobs)
+    direct_tasks: set[asyncio.Task[Any]] = set()
     enforce_model_catalog = agent is None
     if voice_transcriber is not None:
         voice = voice_transcriber
@@ -317,6 +337,42 @@ def create_app(
             == "true"
         )
 
+    @asynccontextmanager
+    async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
+        nonlocal accepting_jobs
+        accepting_jobs = False
+        async with AsyncExitStack() as stack:
+            stack.callback(resources.close_workers)
+            resources.open()
+            with use_resources(resources):
+                if postgres is not None:
+                    stack.push_async_callback(asyncio.to_thread, postgres.close)
+                    await run_blocking(postgres.open, maximum=settings.analytics_max,
+                                       timeout=settings.pool_timeout)
+                if workflow_journal is not None:
+                    stack.push_async_callback(workflow_journal.close)
+                    await workflow_journal.open()
+                stack.push_async_callback(resources.close_http)
+                await preload_encoder()
+                await prepare_semantic_graphs()
+                accepting_jobs = True
+                try:
+                    yield
+                finally:
+                    accepting_jobs = False
+                    active = {task for task in (*chat_tasks.values(), *direct_tasks)
+                              if not task.done()}
+                    if active:
+                        _, pending = await asyncio.wait(active, timeout=settings.shutdown_grace)
+                        for task in pending:
+                            task.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if history_writes:
+                        await asyncio.wait(tuple(history_writes), timeout=settings.shutdown_grace)
+                    await resources.drain_workers(settings.shutdown_grace)
+                    logger.info("queryflow_resource_shutdown http=%s postgres=%s",
+                                resources.http_counts, postgres.pool_stats() if postgres else {})
+
     app = FastAPI(
         title="Semantic Text-to-SQL v5",
         version="0.5.0",
@@ -324,9 +380,16 @@ def create_app(
             "Bounded context selection, compact grounding, SQL-only generation, "
             "safety-first validation, and read-only execution."
         ),
+        lifespan=lifespan,
     )
-    if isinstance(postgres, RemoteDatabaseRegistry):
-        app.router.add_event_handler("shutdown", postgres.close)
+    app.state.resources = resources
+    app.add_middleware(ResourceScopeMiddleware, resources=resources)
+
+    @app.exception_handler(ResourceCapacityError)
+    async def resource_capacity_response(
+        request: Request, exc: ResourceCapacityError,
+    ) -> JSONResponse:
+        return JSONResponse(status_code=429, content={"detail": str(exc)})
 
     @app.exception_handler(DatabaseError)
     async def database_error_response(request: Request, exc: DatabaseError) -> JSONResponse:
@@ -372,12 +435,11 @@ def create_app(
             return
         timeout = float(os.environ.get("TEXT2SQL_EMBEDDING_STARTUP_TIMEOUT_SECONDS", "15"))
         try:
-            await asyncio.wait_for(asyncio.to_thread(dense_encoder.initialize), timeout=timeout)
+            await asyncio.wait_for(run_blocking(dense_encoder.initialize), timeout=timeout)
         except (TimeoutError, RuntimeError, ImportError) as exc:
             dense_encoder.disable(f"Startup initialization failed: {exc}")
             logger.warning("dense_encoder_disabled=%s", exc)
 
-    app.router.add_event_handler("startup", preload_encoder)
     hybrid_retriever = HybridSchemaRetriever(
         dense_encoder,
         max_tables=int(os.environ.get("TEXT2SQL_RETRIEVAL_TABLES", "5")),
@@ -429,8 +491,7 @@ def create_app(
                             question_service.graph_store.remember(snapshot)
                     except (ValueError, OSError, DatabaseError) as exc:
                         logger.warning("semantic_graph_unavailable type=%s", type(exc).__name__)
-        await asyncio.to_thread(build)
-    app.router.add_event_handler("startup", prepare_semantic_graphs)
+        await run_blocking(build)
     conversation_store_value = os.environ.get("TEXT2SQL_CONVERSATION_STORE")
     conversation_path = Path(conversation_store_value) if conversation_store_value else None
     conversations = ConversationStore(
@@ -548,7 +609,7 @@ def create_app(
                     raise HTTPException(409, {"code": outcome.status, "message": outcome.reason})
                 spec = outcome.spec
             else:
-                spec = await asyncio.to_thread(build_dashboard, request, lambda *_: source)
+                spec = await run_blocking(build_dashboard, request, lambda *_: source)
             return dashboard_revisions.commit(request.session_id, spec, expected)
         except DashboardError as exc:
             raise HTTPException(exc.status_code, str(exc)) from exc
@@ -613,7 +674,7 @@ def create_app(
                 budget = RequestBudget(10, max_model_calls=0, max_database_calls=2)
                 try:
                     checked = await budget.wait(
-                        asyncio.to_thread(
+                        run_blocking(
                             active_agent.check,
                             CheckRequest(db_id=request.db_id, sql=source.sql,
                                          dialect=source.dialect, execute=False),
@@ -627,7 +688,7 @@ def create_app(
                             409, "Saved SQL no longer matches its authorized scope.",
                         )
                     columns, fetched, has_more = await budget.wait(
-                        asyncio.to_thread(
+                        run_blocking(
                             database.execute, request.db_id, source.sql,
                             max_rows=end, timeout_seconds=min(5.0, budget.remaining()),
                         ), kind="database",
@@ -824,7 +885,7 @@ def create_app(
             raise HTTPException(404, "Database is unavailable.")
         if current is None or current.db_id != request.db_id:
             raise HTTPException(404, "No active analytical context for this historical result.")
-        data = await asyncio.to_thread(
+        data = await run_blocking(
             runs.inspect_result, request.session_id, request.db_id, request.result_id,
             offset=request.offset, page_size=request.page_size,
         )
@@ -911,7 +972,7 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         conversations.reset(session_id)
         clear_session_reset_caches(session_id)
-        await asyncio.to_thread(runs.mark_memory_reset, session_id)
+        await run_blocking(runs.mark_memory_reset, session_id)
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/databases/{db_id}/glossary")
@@ -943,7 +1004,7 @@ def create_app(
     async def database_schema(db_id: str) -> dict[str, Any]:
         """Browse live schema and labeled profile relationships without exposing rows."""
         database = configured_database(db_id)
-        schema = await asyncio.to_thread(database.inspect, db_id)
+        schema = await run_blocking(database.inspect, db_id)
         live_columns = {
             (table.name, column.name) for table in schema.tables for column in table.columns
         }
@@ -1036,7 +1097,7 @@ def create_app(
         if len(search_term) > 64:
             raise HTTPException(status_code=400, detail="Search term is too long.")
         try:
-            schema = await asyncio.to_thread(database.inspect, db_id)
+            schema = await run_blocking(database.inspect, db_id)
         except DatabaseError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         table_info = next((item for item in schema.tables if item.name == table), None)
@@ -1057,7 +1118,7 @@ def create_app(
         # field from value discovery even when the raw schema still lists it.
         profile = None
         try:
-            profile = await asyncio.to_thread(profiles.load, schema.dialect, db_id)
+            profile = await run_blocking(profiles.load, schema.dialect, db_id)
         except (DatabaseError, OSError, ValueError):
             profile = None
         for item in profile.columns if profile else []:
@@ -1114,11 +1175,11 @@ def create_app(
             parameters = ()
         try:
             if isinstance(database, RemoteDatabaseRegistry) and db_id in database.connections:
-                _, rows, _ = await asyncio.to_thread(
+                _, rows, _ = await run_blocking(
                     database.lookup_values, db_id, table, column, search_term, exact=exact,
                 )
             else:
-                _, rows, _ = await asyncio.to_thread(
+                _, rows, _ = await run_blocking(
                     database.execute, db_id, sql, max_rows=101,
                     timeout_seconds=2.0, parameters=parameters,
                 )
@@ -1222,7 +1283,7 @@ def create_app(
     async def semantic_catalog(db_id: str) -> dict[str, Any]:
         """Governed semantic catalog composed with live schema and profile status."""
         database = configured_database(db_id)
-        schema = await asyncio.to_thread(database.inspect, db_id)
+        schema = await run_blocking(database.inspect, db_id)
         try:
             profile = profiles.load(schema.dialect, db_id)
         except (OSError, ValueError):
@@ -1240,7 +1301,7 @@ def create_app(
     async def semantic_catalog_verification(db_id: str) -> dict[str, Any]:
         """Deterministic evidence probes for the registered catalog document."""
         database = configured_database(db_id)
-        schema = await asyncio.to_thread(database.inspect, db_id)
+        schema = await run_blocking(database.inspect, db_id)
         if database is sqlite:
             runner = sqlite_runner(sqlite, db_id)
         else:
@@ -1252,7 +1313,7 @@ def create_app(
                 status_code=404,
                 detail="No semantic catalog document is registered for this database.",
             )
-        report = await asyncio.to_thread(verify_catalog, document, schema, runner, schema.dialect)
+        report = await run_blocking(verify_catalog, document, schema, runner, schema.dialect)
         return report.model_dump()
 
     @app.post("/api/check", response_model=CheckResponse)
@@ -1269,7 +1330,7 @@ def create_app(
                     "administrative check endpoint."
                 ),
             )
-        return await asyncio.to_thread(active_agent.check, request)
+        return await run_blocking(active_agent.check, request)
 
     async def process_chat(
         request: ChatRequest, *, persist_state: bool = True
@@ -1288,7 +1349,9 @@ def create_app(
         visualization_usage = TokenUsage()
         governed_metric_evidence: str | None = None
         request_budget = active_request_budget() or RequestBudget(
-            timeout_seconds=float(os.environ.get("TEXT2SQL_REQUEST_TIMEOUT_SECONDS", "180")),
+            timeout_seconds=remaining_timeout(
+                float(os.environ.get("TEXT2SQL_REQUEST_TIMEOUT_SECONDS", "180"))
+            ),
             max_model_calls=int(os.environ.get("TEXT2SQL_REQUEST_MAX_MODEL_CALLS", "6")),
             max_database_calls=int(os.environ.get("TEXT2SQL_REQUEST_MAX_DATABASE_CALLS", "24")),
         )
@@ -1777,7 +1840,7 @@ def create_app(
         if operation == "RESET_CONTEXT":
             conversations.reset(request.session_id)
             clear_session_reset_caches(request.session_id)
-            await asyncio.to_thread(runs.mark_memory_reset, request.session_id)
+            await run_blocking(runs.mark_memory_reset, request.session_id)
             return ChatResponse(
                 session_id=request.session_id,
                 operation="RESET_CONTEXT",
@@ -1992,7 +2055,7 @@ def create_app(
                     else:
                         timeout_seconds = max(0.5, min(5.0, request_budget.remaining()))
                         try:
-                            old_columns, old_rows, old_truncated = await asyncio.to_thread(
+                            old_columns, old_rows, old_truncated = await run_blocking(
                                 database.execute,
                                 request.db_id,
                                 previous.last_sql,
@@ -2132,7 +2195,7 @@ def create_app(
             )
             if database is not None:
                 try:
-                    schema = await asyncio.to_thread(database.inspect, request.db_id)
+                    schema = await run_blocking(database.inspect, request.db_id)
                     profile = profiles.load(schema.dialect, request.db_id)
                     suggested_filters = discover_filters(
                         schema=schema,
@@ -2312,7 +2375,7 @@ def create_app(
         try:
             if len(history_writes) >= max_jobs:
                 raise TimeoutError("History writers are at capacity.")
-            write = asyncio.create_task(asyncio.to_thread(
+            write = asyncio.create_task(run_blocking(
                 runs.record,
                 build_run_record(
                     {
@@ -2670,10 +2733,7 @@ def create_app(
 
     from semantic_text2sql.workflow_checkpoints import WorkflowCheckpoints
 
-    workflow_journal = WorkflowCheckpoints.from_environment()
-    if workflow_journal is not None:
-        app.router.add_event_handler("startup", workflow_journal.open)
-        app.router.add_event_handler("shutdown", workflow_journal.close)
+    workflow_journal = WorkflowCheckpoints.from_environment(settings)
 
     conversational_agent = ConversationalAnalyticsAgent(
         bridge=bridge,
@@ -2742,7 +2802,30 @@ def create_app(
 
     @app.post("/api/chat", response_model=ChatResponse)
     async def chat(request: ChatRequest) -> ChatResponse:
-        epoch = conversations.reset_epoch(request.session_id)
+        nonlocal active_turns
+        if not accepting_jobs:
+            raise HTTPException(503, "Queryflow is shutting down.")
+        is_job = current_job.get() is not None
+        if not is_job and (turn_slots.locked() or reserved_jobs > 0):
+            raise HTTPException(429, "Queryflow is at capacity. Wait for a request to finish.")
+        task = asyncio.current_task()
+        if task is not None and not is_job:
+            direct_tasks.add(task)
+        try:
+            await turn_slots.acquire()
+            active_turns += 1
+            try:
+                with use_turn_deadline(monotonic() + chat_timeout()):
+                    return await chat_turn(request)
+            finally:
+                active_turns -= 1
+                turn_slots.release()
+        finally:
+            if task is not None:
+                direct_tasks.discard(task)
+
+    async def chat_turn(request: ChatRequest) -> ChatResponse:
+        epoch = await run_blocking(conversations.reset_epoch, request.session_id)
         if request._reset_epoch is not None and request._reset_epoch != epoch:
             raise HTTPException(409, "Conversation was reset before this request started.")
         request._reset_epoch = epoch
@@ -2751,6 +2834,11 @@ def create_app(
             return await dispatch_chat(request)
         finally:
             turn_epochs.reset(epoch_token)
+
+    def chat_timeout() -> float:
+        name = ("TEXT2SQL_ASSISTANT_TIMEOUT_SECONDS" if conversational_agent_enabled()
+                else "TEXT2SQL_REQUEST_TIMEOUT_SECONDS")
+        return float(os.environ.get(name, "180"))
 
     async def dispatch_chat(request: ChatRequest) -> ChatResponse:
         if conversational_agent_enabled():
@@ -2826,7 +2914,7 @@ def create_app(
         started = perf_counter()
         try:
             checked = await budget.wait(
-                asyncio.to_thread(
+                run_blocking(
                     active_agent.check,
                     CheckRequest(
                         db_id=record.db_id,
@@ -2924,13 +3012,24 @@ def create_app(
         return await refresh_historical_sql(run_id, session_id)
 
     async def run_chat_job(job_id: str, request: ChatRequest) -> None:
+        nonlocal active_turns, reserved_jobs
         job = chat_jobs[job_id]
-        job["status"] = "running"
-        job["stage"] = "conversation"
-        job["events"].append({"stage": "conversation", "elapsed_ms": 0})
+        job["started_task"] = True
         job_token = current_job.set(job_id)
+        admitted = False
         try:
-            response = await chat(request)
+            async with asyncio.timeout(remaining_timeout(settings.pool_timeout)):
+                await turn_slots.acquire()
+            admitted = True
+            active_turns += 1
+            reserved_jobs -= 1
+            job["status"] = "running"
+            job["stage"] = "conversation"
+            job["events"].append({
+                "stage": "conversation",
+                "elapsed_ms": round((perf_counter() - float(job["started_at"])) * 1000),
+            })
+            response = await chat_turn(request)
             job.update(
                 status="completed",
                 stage="completed",
@@ -2941,20 +3040,48 @@ def create_app(
             job.update(status="cancelled", stage="cancelled")
             job.setdefault("finished_at", perf_counter())
             raise
-        except Exception as exc:  # pragma: no cover - defensive job boundary
-            job.update(status="failed", stage="failed", error=str(exc), finished_at=perf_counter())
+        except TimeoutError:
+            job.update(status="failed", stage="failed",
+                       error="Queryflow could not start or complete the request in time.",
+                       finished_at=perf_counter())
+        except HTTPException as exc:
+            job.update(status="failed", stage="failed",
+                       error=(exc.detail if exc.status_code == 409 else
+                              "The request could not be completed."),
+                       finished_at=perf_counter())
+        except Exception as exc:  # defensive job boundary
+            logger.warning("queryflow_job_failure type=%s", type(exc).__name__)
+            job.update(status="failed", stage="failed", error="The request could not be completed.",
+                       finished_at=perf_counter())
         finally:
+            if admitted:
+                active_turns -= 1
+                turn_slots.release()
+            else:
+                reserved_jobs -= 1
             current_job.reset(job_token)
 
     @app.post("/api/chat/jobs", status_code=202)
     async def start_chat_job(request: ChatRequest) -> dict[str, str]:
+        nonlocal reserved_jobs
         cleanup_jobs()
-        if sum(job.get("status") in {"queued", "running"}
-               for job in chat_jobs.values()) >= max_jobs:
+        if not accepting_jobs:
+            raise HTTPException(503, "Queryflow is shutting down.")
+        if active_turns + reserved_jobs >= min(
+            max_jobs, settings.active_jobs + settings.pending_jobs,
+        ):
             raise HTTPException(429, "Queryflow is at capacity. Wait for a request to finish.")
-        request._reset_epoch = conversations.reset_epoch(request.session_id)
+        # Reserve admission before yielding to the persistence worker.
+        reserved_jobs += 1
+        try:
+            request._reset_epoch = await run_blocking(conversations.reset_epoch, request.session_id)
+            if not accepting_jobs:
+                raise HTTPException(503, "Queryflow is shutting down.")
+        except BaseException:
+            reserved_jobs -= 1
+            raise
         job_id = uuid4().hex
-        chat_jobs[job_id] = {
+        job: dict[str, Any] = {
             "job_id": job_id,
             "session_id": request.session_id,
             "status": "queued",
@@ -2965,7 +3092,17 @@ def create_app(
             "error": None,
             "events": [],
         }
-        chat_tasks[job_id] = asyncio.create_task(run_chat_job(job_id, request))
+        chat_jobs[job_id] = job
+        with use_turn_deadline(monotonic() + chat_timeout()):
+            task = asyncio.create_task(run_chat_job(job_id, request))
+        chat_tasks[job_id] = task
+
+        def finish_unstarted(done: asyncio.Task[None]) -> None:
+            nonlocal reserved_jobs
+            if done.cancelled() and not job.get("started_task"):
+                reserved_jobs -= 1
+
+        task.add_done_callback(finish_unstarted)
         return {"job_id": job_id, "status": "queued"}
 
     @app.get("/api/chat/jobs/{job_id}")
@@ -2975,7 +3112,7 @@ def create_app(
         if job is None:
             raise HTTPException(status_code=404, detail="Chat job was not found.")
         return {
-            **job,
+            **{name: value for name, value in job.items() if name != "started_task"},
             "elapsed_ms": round(
                 (float(job.get("finished_at", perf_counter())) - float(job["started_at"])) * 1_000
             ),

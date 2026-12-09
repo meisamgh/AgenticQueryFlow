@@ -49,8 +49,14 @@ from semantic_text2sql.models import (
     TurnContext,
 )
 from semantic_text2sql.plotting_service import design_chart
+from semantic_text2sql.resources import run_blocking
 from semantic_text2sql.result_cache import RecentResult
-from semantic_text2sql.runtime import RequestBudget, RequestBudgetExceeded, use_request_budget
+from semantic_text2sql.runtime import (
+    RequestBudget,
+    RequestBudgetExceeded,
+    remaining_timeout,
+    use_request_budget,
+)
 from semantic_text2sql.visualization import parse_intent
 from semantic_text2sql.visualization_recommender import LLMChartProposal, profile_chart_result
 from semantic_text2sql.workflow_checkpoints import WorkflowCheckpoints
@@ -954,7 +960,9 @@ class ConversationalAnalyticsAgent:
         runner._reviewed_candidates = set()
         runner._investigation_id = uuid4().hex
         runner._budget = RequestBudget(
-            timeout_seconds=float(os.environ.get("TEXT2SQL_ASSISTANT_TIMEOUT_SECONDS", "180")),
+            timeout_seconds=remaining_timeout(
+                float(os.environ.get("TEXT2SQL_ASSISTANT_TIMEOUT_SECONDS", "180"))
+            ),
             max_model_calls=int(os.environ.get("TEXT2SQL_ASSISTANT_MAX_MODEL_CALLS", "12")),
             max_database_calls=int(os.environ.get("TEXT2SQL_ASSISTANT_MAX_DATABASE_CALLS", "24")),
         )
@@ -2280,7 +2288,7 @@ class ConversationalAnalyticsAgent:
             reference = question.strip()
             inspected = None
             if self.history_inspector:
-                inspected = await asyncio.to_thread(
+                inspected = await run_blocking(
                     self.history_inspector, self._request.session_id,
                     self._request.db_id, reference,
                 )
@@ -2318,7 +2326,7 @@ class ConversationalAnalyticsAgent:
                 self.bridge.semantic_catalogs
                 and self.bridge.semantic_catalogs.load(self._request.db_id) is not None)
             metadata_started = perf_counter()
-            output = await self._budget.wait(asyncio.to_thread(self.bridge.get_business_context,
+            output = await self._budget.wait(run_blocking(self.bridge.get_business_context,
                 MetadataToolInput(
                     db_id=self._request.db_id,
                     question=question

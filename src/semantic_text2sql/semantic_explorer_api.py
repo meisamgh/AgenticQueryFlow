@@ -15,6 +15,7 @@ from semantic_text2sql.glossary import GlossaryStore
 from semantic_text2sql.join_resolver import resolve_joins
 from semantic_text2sql.postgres import PostgresRegistry
 from semantic_text2sql.profiling import ProfileStore
+from semantic_text2sql.resources import run_blocking
 from semantic_text2sql.semantic_catalog import SemanticCatalogStore, schema_fingerprint
 from semantic_text2sql.semantic_explorer import (
     EDGE_KINDS,
@@ -80,7 +81,7 @@ def semantic_explorer_router(
 
     async def current(db_id: str) -> tuple[ExplorerIndex, list[str], Any]:
         try:
-            return await asyncio.wait_for(asyncio.to_thread(load, db_id), timeout=10)
+            return await asyncio.wait_for(run_blocking(load, db_id), timeout=10)
         except TimeoutError as exc:
             raise HTTPException(503, "Metadata inspection timed out. Try again later.") from exc
         except (ValueError, OSError) as exc:

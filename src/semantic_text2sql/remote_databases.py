@@ -376,8 +376,12 @@ class RemoteDatabaseRegistry(PostgresRegistry):
         )
 
     def close(self) -> None:
-        for engine in self._engines.values():
-            engine.dispose()
+        try:
+            for engine in self._engines.values():
+                engine.dispose()
+            self._engines.clear()
+        finally:
+            super().close()
 
 
 def _row(row: Any) -> list[Any]:

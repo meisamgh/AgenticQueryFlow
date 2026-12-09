@@ -139,6 +139,32 @@ git diff --check
 
 These checks cover software behavior, including scripted integrations. They **do not** establish live connectivity, end-to-end business-semantic correctness, or production readiness. Graph-on accuracy and independent business-rule validation still require evaluation on the target workload.
 
+## Connection pools and capacity
+
+```text
+FastAPI lifespan
+  ├─ HTTPX clients and provider admission
+  ├─ PostgreSQL: checkpoints | leases | budget | one pool per analytical datasource
+  └─ bounded general, diagnostic, and CrewAI workers
+Each turn retains its own state, deadline, budget, and transactions.
+```
+
+See the resource tuning block in `.env.example`. Limits are per server process;
+multiply by worker count and datasource count when sizing PostgreSQL capacity.
+Use upstream admission or a shared queue for global limits. No state migration
+is needed for pooling. For rollback, stop the worker and deploy the previous
+revision without changing the state database. A cancelled synchronous call may
+retain a worker slot until its native timeout; cancellation does not kill a thread.
+
+Run the local transport benchmark with
+`uv run python benchmarks/benchmark_resource_pools.py --waves 10`.
+Set `TEXT2SQL_TEST_POSTGRES_DSN` to a disposable database to include PostgreSQL.
+In one loopback run at concurrency 20, fresh versus pooled connections were
+220 vs 20 (HTTP TCP) and 220 vs 6 (PostgreSQL); warm p95 was 83.81 vs 49.59 ms.
+No errors occurred. This used fixed provider output and identical SQL, not live
+inference or a production workload. The first cold run includes one-time process
+initialization and should not be used to estimate startup savings.
+
 ## Project status
 
 AgenticQueryFlow is intended for **controlled analytics pilots** with reviewed business definitions and governed access. Shared or public deployment requires production-grade identity, session ownership, authorization, and operational controls. External dashboard sharing is not enabled.

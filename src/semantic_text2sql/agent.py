@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import os
 from collections import Counter
@@ -51,6 +50,7 @@ from semantic_text2sql.recovery import (
     review_unresolved_recovery,
 )
 from semantic_text2sql.runtime import RequestBudget
+from semantic_text2sql.resources import run_blocking
 from semantic_text2sql.strategy import route_question
 from semantic_text2sql.validator import (
     clean_model_sql,
@@ -156,8 +156,8 @@ class TextToSQLAgent:
                 schema = snapshot.live_schema
             else:
                 if budget is not None:
-                    budget.claim("database")
-                schema = database.inspect(request.db_id)
+                    await budget.reserve("database")
+                schema = await run_blocking(database.inspect, request.db_id)
         except DatabaseError:
             return GenerateResponse(
                 db_id=request.db_id,
@@ -356,7 +356,7 @@ class TextToSQLAgent:
                 )
                 if validation.valid:
                     try:
-                        validation = await asyncio.to_thread(
+                        validation = await run_blocking(
                             _validate_result_equivalence,
                             database,
                             request.db_id,
@@ -368,7 +368,7 @@ class TextToSQLAgent:
                         )
                         if validation.valid:
                             optimization_evidence = (
-                                await asyncio.to_thread(
+                                await run_blocking(
                                     _benchmark_optimization,
                                     database,
                                     request.db_id,
@@ -384,12 +384,12 @@ class TextToSQLAgent:
                                 final_sql = sqlglot_candidate
                                 if request.execute:
                                     if budget is not None:
-                                        budget.claim("database")
+                                        await budget.reserve("database")
                                     (
                                         executed_columns,
                                         executed_rows,
                                         executed_truncated,
-                                    ) = await asyncio.to_thread(
+                                    ) = await run_blocking(
                                         database.execute,
                                         request.db_id,
                                         final_sql,
@@ -486,7 +486,7 @@ class TextToSQLAgent:
                 collaboration_ledger = [*collaboration_ledger, *candidate_ledger]
             execution_latency_ms: int | None = None
             if validation.valid and request.optimization_required and request.previous_sql:
-                validation = await asyncio.to_thread(
+                validation = await run_blocking(
                     _validate_result_equivalence,
                     database,
                     request.db_id,
@@ -497,7 +497,7 @@ class TextToSQLAgent:
                     budget=budget,
                 )
             if validation.valid and request.optimization_required and request.previous_sql:
-                measured_optimization = await asyncio.to_thread(
+                measured_optimization = await run_blocking(
                     _benchmark_optimization,
                     database,
                     request.db_id,
@@ -544,7 +544,7 @@ class TextToSQLAgent:
                     )
                     try:
                         if candidate_validation.valid:
-                            candidate_validation = await asyncio.to_thread(
+                            candidate_validation = await run_blocking(
                                 _validate_result_equivalence,
                                 database,
                                 request.db_id,
@@ -556,7 +556,7 @@ class TextToSQLAgent:
                             )
                         if candidate_validation.valid:
                             candidate_evidence = (
-                                await asyncio.to_thread(
+                                await run_blocking(
                                     _benchmark_optimization,
                                     database,
                                     request.db_id,
@@ -601,8 +601,8 @@ class TextToSQLAgent:
                 execution_started = perf_counter_ns()
                 try:
                     if budget is not None:
-                        budget.claim("database")
-                    executed_columns, executed_rows, executed_truncated = await asyncio.to_thread(
+                        await budget.reserve("database")
+                    executed_columns, executed_rows, executed_truncated = await run_blocking(
                         database.execute, request.db_id, sql, max_rows=request.max_rows
                     )
                 except DatabaseError as error:
@@ -688,8 +688,8 @@ class TextToSQLAgent:
                 and optimization_evidence.status == "equivalent_not_faster"
             ):
                 if budget is not None:
-                    budget.claim("database")
-                baseline_columns, baseline_rows, baseline_truncated = await asyncio.to_thread(
+                    await budget.reserve("database")
+                baseline_columns, baseline_rows, baseline_truncated = await run_blocking(
                     database.execute,
                     request.db_id,
                     request.previous_sql,
@@ -735,8 +735,8 @@ class TextToSQLAgent:
                 and baseline_validation.valid
             ):
                 if budget is not None:
-                    budget.claim("database")
-                baseline_columns, baseline_rows, baseline_truncated = await asyncio.to_thread(
+                    await budget.reserve("database")
+                baseline_columns, baseline_rows, baseline_truncated = await run_blocking(
                     database.execute,
                     request.db_id,
                     request.previous_sql,

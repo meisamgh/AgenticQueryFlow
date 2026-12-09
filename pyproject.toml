@@ -13,6 +13,7 @@ dependencies = [
   "networkx>=3.4,<4",
   "pydantic>=2.11,<3",
   "psycopg[binary]>=3.2,<4",
+  "psycopg-pool>=3.2,<4",
   "sqlglot>=27,<29",
   "uvicorn[standard]>=0.35,<1",
 ]
@@ -26,7 +27,7 @@ dev = [
 ]
 
 [project.optional-dependencies]
-workflow-postgres = ["langgraph-checkpoint-postgres==3.0.4", "psycopg-pool>=3.2,<4", "pycryptodome>=3.23,<4"]
+workflow-postgres = ["langgraph-checkpoint-postgres==3.0.4", "pycryptodome>=3.23,<4"]
 ml = ["lightgbm>=4.6,<5"]
 mysql = ["SQLAlchemy>=2.0,<2.1", "PyMySQL>=1.1,<2"]
 sqlserver = ["SQLAlchemy>=2.0,<2.1", "pyodbc>=5,<6"]

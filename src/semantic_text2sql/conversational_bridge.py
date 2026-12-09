@@ -7,7 +7,6 @@ or executes SQL and never opens a database connection directly.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import re
 from collections.abc import Awaitable, Callable
@@ -30,6 +29,7 @@ from semantic_text2sql.models import (
 )
 from semantic_text2sql.postgres import PostgresRegistry
 from semantic_text2sql.profiling import ProfileStore
+from semantic_text2sql.resources import run_blocking
 from semantic_text2sql.runtime import RequestBudget, active_request_budget
 from semantic_text2sql.semantic_catalog import SemanticCatalogStore
 
@@ -160,7 +160,7 @@ class ConversationalAnalyticsBridge:
         budget = active_request_budget() or RequestBudget(
             timeout_seconds=10, max_model_calls=0, max_database_calls=1)
         catalog_check = bool(self.semantic_catalogs and self.semantic_catalogs.load(request.db_id))
-        result = await budget.wait(asyncio.to_thread(self.get_business_context,
+        result = await budget.wait(run_blocking(self.get_business_context,
             MetadataToolInput(db_id=request.db_id, question=request.message)
         ), kind="database" if catalog_check else "work")
         response = self._tool_response(request, result)
@@ -203,7 +203,7 @@ class ConversationalAnalyticsBridge:
         target: str = "",
     ) -> MetadataToolOutput:
         """Return facts for the requested metadata capability, not a generic search."""
-        schema = await asyncio.to_thread(self._registry(db_id).inspect, db_id)
+        schema = await run_blocking(self._registry(db_id).inspect, db_id)
         profile = self.profiles.load(schema.dialect, db_id)
         tokens = {part.casefold() for part in re.findall(r"[A-Za-z_][A-Za-z_0-9]*", target)}
         selected = [item for item in schema.tables if item.name.casefold() in tokens]
@@ -260,7 +260,7 @@ class ConversationalAnalyticsBridge:
         """Read allowlisted schema; use the existing retriever for column questions."""
         budget = RequestBudget(timeout_seconds=10, max_model_calls=0, max_database_calls=1)
         schema = await budget.wait(
-            asyncio.to_thread(self._registry(tool_input.db_id).inspect, tool_input.db_id),
+            run_blocking(self._registry(tool_input.db_id).inspect, tool_input.db_id),
             kind="database",
         )
         question = tool_input.question
@@ -269,7 +269,7 @@ class ConversationalAnalyticsBridge:
             profile = self.profiles.load(schema.dialect, tool_input.db_id)
             glossary = self.glossaries.load(tool_input.db_id)
             _, selection, _ = await budget.wait(
-                asyncio.to_thread(
+                run_blocking(
                     self.retriever.retrieve, question, None, schema, profile, glossary
                 ),
                 kind="work",

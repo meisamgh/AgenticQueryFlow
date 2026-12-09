@@ -684,7 +684,11 @@ def test_chat_request_uses_environment_models_unless_explicitly_overridden(monke
 
 
 def test_chat_job_reports_progress_and_completion() -> None:
-    client = TestClient(create_app())
+    with TestClient(create_app()) as client:
+        _assert_chat_job_reports_progress_and_completion(client)
+
+
+def _assert_chat_job_reports_progress_and_completion(client: TestClient) -> None:
     started = client.post(
         "/api/chat/jobs",
         json={

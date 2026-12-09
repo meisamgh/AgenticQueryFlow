@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 from collections.abc import Callable, Mapping
@@ -45,6 +44,7 @@ from semantic_text2sql.ontology import LocalOntologyAdapter
 from semantic_text2sql.postgres import PostgresRegistry
 from semantic_text2sql.profiling import ProfileStore
 from semantic_text2sql.recovery import RecoveryCoordinator, RecoveryTools, recovery_feedback
+from semantic_text2sql.resources import run_blocking
 from semantic_text2sql.runtime import RequestBudget, RequestBudgetExceeded
 from semantic_text2sql.semantic_catalog import SemanticCatalogStore
 from semantic_text2sql.semantic_graph import SemanticGraphStore, compile_graph, graph_identity
@@ -126,10 +126,10 @@ class TextToSQLService:
         if progress:
             progress("retrieval")
         database = self._database(db_id)
-        schema = await budget.wait(asyncio.to_thread(database.inspect, db_id), kind="database")
+        schema = await budget.wait(run_blocking(database.inspect, db_id), kind="database")
         dialect = schema.dialect
         database_profile = await budget.wait(
-            asyncio.to_thread(self.profiles.load, dialect, db_id), kind="work"
+            run_blocking(self.profiles.load, dialect, db_id), kind="work"
         )
         ontology = (LocalOntologyAdapter(schema, database_profile, self.semantic_catalogs,
                                          self.graph_store, self.glossaries)
@@ -268,7 +268,7 @@ class TextToSQLService:
                 "kpi_grounding": pin,
             } if pin else {})
             planner_schema, retrieval_selection, retrieval_trace = await budget.wait(
-                asyncio.to_thread(
+                run_blocking(
                     self.retriever.retrieve,
                     question,
                     retrieval_evidence,
@@ -320,17 +320,17 @@ class TextToSQLService:
         if graph_enabled and (self.graph_store or (kpi_first and metric_facts)):
             graph_started = perf_counter()
             graph_store = self.graph_store
-            snapshot = await budget.wait(asyncio.to_thread(lambda: graph_store.load(
+            snapshot = await budget.wait(run_blocking(lambda: graph_store.load(
                 db_id, identity=graph_identity(schema, catalog, database_profile,
                                                glossary))), kind="work") if graph_store else None
             if snapshot is None and kpi_first and metric_facts:
-                snapshot = await budget.wait(asyncio.to_thread(
+                snapshot = await budget.wait(run_blocking(
                     compile_graph, schema, catalog, database_profile, glossary), kind="work")
                 if graph_store:
-                    await budget.wait(asyncio.to_thread(graph_store.remember, snapshot),
+                    await budget.wait(run_blocking(graph_store.remember, snapshot),
                                       kind="work")
             if snapshot:
-                resolution = await budget.wait(asyncio.to_thread(resolve_joins,
+                resolution = await budget.wait(run_blocking(resolve_joins,
                     list(dict.fromkeys([*context_request.tables, *[item.source_relation
                         for item in contract.approved_metrics]])), schema, snapshot=snapshot,
                     compiled_network=(graph_store.network(db_id, identity=snapshot.identity)
