@@ -25,6 +25,8 @@ class RequestBudget:
     started_at: float = field(default_factory=monotonic)
     model_calls: int = 0
     database_calls: int = 0
+    delegation_calls: int = 0
+    collaboration_calls: int = 0
     durable_reserve: Callable[[str], None] | None = field(default=None, repr=False)
     durable_record: Callable[[int | None, int | None], None] | None = field(
         default=None, repr=False,
@@ -93,7 +95,17 @@ class RequestBudget:
                 if self.durable_reserve:
                     self.durable_reserve(kind)
                 self.database_calls += 1
-            elif kind in {"repair", "delegation", "collaboration"} and self.durable_reserve:
+            elif kind in {"delegation", "collaboration"}:
+                count = self.delegation_calls if kind == "delegation" else self.collaboration_calls
+                if count >= 2:
+                    raise RequestBudgetExceeded("The collaboration budget was exhausted.")
+                if self.durable_reserve:
+                    self.durable_reserve(kind)
+                if kind == "delegation":
+                    self.delegation_calls += 1
+                else:
+                    self.collaboration_calls += 1
+            elif kind == "repair" and self.durable_reserve:
                 self.durable_reserve(kind)
 
 

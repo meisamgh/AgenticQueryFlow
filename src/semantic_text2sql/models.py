@@ -632,6 +632,7 @@ class RecoveryEvent(StrictModel):
 
 
 class Attempt(StrictModel):
+    collaboration_ledger: list[CallLedgerEntry] = Field(default_factory=list, max_length=12)
     number: int = Field(ge=1, le=4)
     sql: str
     normalized_sql: str

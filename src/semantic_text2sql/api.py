@@ -204,6 +204,7 @@ def create_app(
     conversation_completers: dict[str, Any] | None = None,
     voice_transcriber: QwenVoiceTranscriber | GroqVoiceTranscriber | None = None,
     run_history: RunHistoryStore | None = None,
+    crew_completers: dict[str, Any] | None = None,
 ) -> FastAPI:
     enforce_model_catalog = agent is None
     if voice_transcriber is not None:
@@ -2677,6 +2678,10 @@ def create_app(
     conversational_agent = ConversationalAnalyticsAgent(
         bridge=bridge,
         completers=turn_completers,
+        crew_completers=(
+            crew_completers if crew_completers is not None
+            else turn_completers if conversation_completers is None else {}
+        ),
         get_state=accepted_state,
         get_last_response=accepted_result,
         reset_handler=reset_assistant_context,

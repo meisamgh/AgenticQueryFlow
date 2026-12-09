@@ -56,16 +56,22 @@ needed. Subsequent tool steps, history branches and dashboard edits are not
 resumable. No full response, result rows or credentials are checkpointed.
 Configure retention operationally before enabling this in a long-lived service.
 
-## Optional CrewAI advisory review
+## Unified recovery collaboration
 
-Install with `uv sync --extra crew-advisory`, and set
-`TEXT2SQL_CREW_ADVISORY_ENABLED=true`, `OTEL_SDK_DISABLED=true`, and
-`CREWAI_TRACING_ENABLED=false`. Complex comparison, rolling period, cohort
-and attribution objectives may trigger a Business Analyst followed by a SQL
-Critic. They return bounded structured advisory notes. Both use the existing
-provider via the shared request budget, with at most three calls and twelve
-seconds. Failures fall back to the ordinary LangGraph decision. The crew has
-no database tools; its notes cannot substitute for governed validation.
+`uv sync` installs CrewAI. The latest recovery rollout keeps collaboration off
+pending comparative evaluation. Set `TEXT2SQL_CREW_RECOVERY_ENABLED=true`
+for controlled testing; remove it to roll back without migrating data.
+The assistant initializes CrewAI lazily for eligible evidence gaps,
+disables CrewAI tracing before import, and uses the configured model provider.
+Normal requests use in-memory limits; durable requests use the same PostgreSQL
+reservations as SQL generation and recovery. No database execution tool is
+exposed to the crew.
+
+Pre-generation, candidate validation and inconclusive execution diagnostics
+share `recovery.review_unresolved_recovery`. The Data Expert can read existing
+scoped diagnostic references. It does not run diagnostic SQL itself or infer
+that a missing value should be replaced. Existing validators, repair loop and
+diagnostic outcomes remain authoritative.
 
 ## Evaluation boundary and remaining work
 
@@ -82,22 +88,28 @@ authorization, trace exports and comparative evaluation remain unimplemented.
 
 ## Experimental hierarchical review
 
-Rerun the PostgreSQL `setup` command to add collaboration counters and the
-event table. Set `TEXT2SQL_CREW_MODE=hierarchical` and use a durable fresh
-analysis request. `adaptive` currently uses the same complexity-word signal,
-not evidence-based activation. `always` bypasses that signal but still requires
-durable admission and budget headroom. `recovery_only` is not implemented.
-Rollback: set `TEXT2SQL_CREW_MODE=disabled`; no data or schema rollback required.
+For optional PostgreSQL-backed auditing, rerun `setup` to add collaboration
+counters and the event table. Ordinary chat does not require PostgreSQL or a
+workflow key. The candidate hook reviews the first non-optimization
+candidate on a FAIL or UNRESOLVED finding. Pre-generation advice is limited to
+unresolved KPI or join grounding already present on the contract. The recovery
+fallback may request advice after inconclusive diagnostics; established
+diagnoses and provider or safety failures bypass it. Advice cannot change
+recovery decisions or authorize new tables. Previous CrewAI enable flags
+are no longer used.
 
 ```text
-LangGraph Reason -> budget admission -> CrewAI Manager
+LangGraph Reason -> SQL tool -> candidate -> deterministic validation
+                                      | semantic finding
+                                      v
+                         budget admission -> CrewAI Manager
                                          | ask or delegate (depth 1)
                                          v
                             Selected specialist -> advisory response
                                          |
                       redacted event -> PostgreSQL
                                          v
-LangGraph decision -> existing governed SQL tool -> validation -> execution
+Existing repair loop (if validation rejected candidate) -> revalidate -> execute
 ```
 
 The manager can select Business Analyst, Schema Expert, SQL Generator (strategy
@@ -112,8 +124,9 @@ type, outcome and duration are stored, not prompt or response content.
 | Actual CrewAI hierarchy | Real optional package, scripted manager selected and asked Schema Expert; one tool interaction, three model calls | No live-provider test |
 | Shared budget | Hierarchy refuses an in-memory-only budget; integration verifies reservation order | No dollar cap or complete token limits |
 | Collaboration timeline | Redacted delegation metadata in call ledger and PostgreSQL | No public timeline, no external trace export |
-| Analytical evidence and recovery | Crew returns advisory notes only; existing SQL validation unchanged | No specialist schema lookup, SQL revision loop, or Recovery Coordinator integration |
-| Evaluation | No A–F benchmark run | No correctness, cost or latency advantage established; default stays disabled |
+| Candidate repair | Real HTTP integration with scripted models, actual CrewAI, SQLite and PostgreSQL: approved net revenue rejected a gross-only candidate; the manager asked a specialist, the scoped tool ran, and SQLite executed only the revalidated revision. | Live provider not tested. |
+| Pre-generation and recovery | Advisory hooks reuse the scoped evidence and preserve existing outcomes. | No additional catalog/graph retrieval; missing-relationship, empty-result and future-period trajectories are not verified end to end. |
+| Evaluation | No A–F benchmark run | No correctness, cost or latency advantage established |
 
 ## Verification matrix — cumulative budget increment
 

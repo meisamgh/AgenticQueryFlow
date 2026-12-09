@@ -29,6 +29,7 @@ from semantic_text2sql.linker import select_schema
 from semantic_text2sql.llm import ModelError, SQLModel
 from semantic_text2sql.models import (
     Attempt,
+    CallLedgerEntry,
     CheckRequest,
     CheckResponse,
     GenerateRequest,
@@ -37,12 +38,18 @@ from semantic_text2sql.models import (
     PipelineTelemetry,
     RecoveryTrace,
     SemanticContract,
+    SemanticFinding,
     TokenUsage,
     ValidationResult,
 )
 from semantic_text2sql.postgres import PostgresRegistry
 from semantic_text2sql.profiling import ProfileStore
-from semantic_text2sql.recovery import RecoveryCoordinator, RecoveryTools, recovery_feedback
+from semantic_text2sql.recovery import (
+    RecoveryCoordinator,
+    RecoveryTools,
+    recovery_feedback,
+    review_unresolved_recovery,
+)
 from semantic_text2sql.runtime import RequestBudget
 from semantic_text2sql.strategy import route_question
 from semantic_text2sql.validator import (
@@ -277,6 +284,24 @@ class TextToSQLAgent:
         seen: set[str] = set()
         rejected_shapes: list[str] = []
         previous_sql = request.previous_sql
+        grounding_ledger: list[CallLedgerEntry] = []
+        grounding = semantic_contract.kpi_grounding
+        if (grounding and not request.optimization_required
+                and (grounding.join_status in {"AMBIGUOUS", "DISCONNECTED"}
+                     or grounding.resolution.status in {"AMBIGUOUS", "UNAVAILABLE"})):
+            notes, grounding_ledger = await review_unresolved_recovery(
+                question=request.question, candidate="", dialect=request.dialect,
+                columns=authorized_columns, context=final_model_context,
+                contract=semantic_contract.model_dump(mode="json", exclude_defaults=True),
+                stage="pre_generation",
+                findings=[SemanticFinding(status="UNRESOLVED", code="GROUNDING_GAP",
+                                          evidence="KPI or relationship grounding is unresolved.")],
+            )
+            if notes:
+                profile_context += (
+                    "\nUnverified grounding advice; do not broaden schema or invent joins:\n"
+                    + "\n".join(notes)
+                )
         baseline_validation: ValidationResult | None = None
         if request.optimization_required and request.previous_sql:
             baseline_validation = validate_sql(
@@ -448,6 +473,17 @@ class TextToSQLAgent:
                     }
                 )
             validation_latency_ms = round((perf_counter_ns() - validation_started) / 1_000_000)
+            collaboration_notes: list[str] = []
+            collaboration_ledger: list[CallLedgerEntry] = grounding_ledger if number == 1 else []
+            if number == 1 and not request.optimization_required:
+                collaboration_notes, candidate_ledger = await review_unresolved_recovery(
+                    question=request.question, candidate=sql, dialect=request.dialect,
+                    columns=authorized_columns, context=final_model_context,
+                    contract=semantic_contract.model_dump(mode="json", exclude_defaults=True),
+                    findings=validation.semantic_findings,
+                    stage="candidate_validation",
+                )
+                collaboration_ledger = [*collaboration_ledger, *candidate_ledger]
             execution_latency_ms: int | None = None
             if validation.valid and request.optimization_required and request.previous_sql:
                 validation = await asyncio.to_thread(
@@ -591,6 +627,7 @@ class TextToSQLAgent:
                     validation_latency_ms=validation_latency_ms,
                     execution_latency_ms=execution_latency_ms,
                     token_usage=usage,
+                    collaboration_ledger=collaboration_ledger[:12],
                 )
             )
             if validation.valid:
@@ -603,6 +640,12 @@ class TextToSQLAgent:
             rejected_shapes.append(fingerprint)
             previous_sql = sql
             feedback = repair_context(validation)
+            if collaboration_notes:
+                feedback += (
+                    "\nUntrusted reviewer suggestions. Verify against the approved contract "
+                    "and schema before use; never change user requirements:\n"
+                    + "\n".join(collaboration_notes)
+                )
             if number == 1 and request.max_attempts > 1:
                 if progress:
                     progress("recovery")

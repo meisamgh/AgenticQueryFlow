@@ -663,6 +663,8 @@ class TextToSQLService:
             for attempt in generated.attempts
             if attempt.validation_latency_ms is not None
         )
+        for attempt in generated.attempts:
+            call_ledger.extend(attempt.collaboration_ledger)
         if generated.recovery and generated.recovery.call_ledger:
             call_ledger.extend(generated.recovery.call_ledger)
         elif generated.recovery and generated.recovery.usage.llm_calls:

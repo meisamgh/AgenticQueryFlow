@@ -16,7 +16,9 @@ from langgraph.graph import END, START, StateGraph
 from sqlglot import exp, parse_one
 from sqlglot.errors import SqlglotError
 
+from semantic_text2sql.crew_evidence import active_evidence_reviewer, build_review_packet
 from semantic_text2sql.database import DatabaseRegistry
+from semantic_text2sql.dialects import DatabaseDialect
 from semantic_text2sql.llm import ModelError
 from semantic_text2sql.models import (
     ApprovedMetricDefinition,
@@ -28,6 +30,7 @@ from semantic_text2sql.models import (
     RecoveryUsage,
     SchemaInfo,
     SemanticContract,
+    SemanticFinding,
     TokenUsage,
 )
 from semantic_text2sql.ontology import OntologyAdapter, configured_local_ontology
@@ -38,6 +41,30 @@ from semantic_text2sql.validator import validate_sql, validate_sql_semantics
 
 MAX_RECOVERY_TOOL_CALLS = 3
 MAX_RECOVERY_MODEL_CALLS = 4
+
+
+async def review_unresolved_recovery(
+    *, question: str, candidate: str, dialect: DatabaseDialect,
+    columns: dict[str, set[str]], context: dict[str, Any],
+    contract: dict[str, Any], findings: list[SemanticFinding],
+    stage: str, diagnostics: list[dict[str, Any]] | None = None,
+    timeout: float | None = None,
+) -> tuple[list[str], list[CallLedgerEntry]]:
+    """Single advisory handoff; callers retain the existing recovery decision policy."""
+    reviewer = active_evidence_reviewer.get()
+    if reviewer is None or (timeout is not None and timeout <= 0):
+        return [], []
+    packet = build_review_packet(
+        question=question, candidate=candidate, dialect=dialect, columns=columns,
+        context=context, contract=contract, findings=findings, stage=stage,
+        diagnostics=diagnostics,
+    )
+    if packet is None:
+        return [], []
+    try:
+        return await asyncio.wait_for(reviewer(packet), timeout=timeout)
+    except TimeoutError:
+        return [], []
 
 
 class RecoveryState(TypedDict):
@@ -546,7 +573,7 @@ class RecoveryCoordinator:
         async def fallback() -> RecoveryTrace:
             if progress:
                 progress("recovery_checks")
-            return await asyncio.to_thread(
+            trace = await asyncio.to_thread(
                 self.investigate,
                 question=question,
                 failed_sql=failed_sql,
@@ -556,6 +583,31 @@ class RecoveryCoordinator:
                 mode=mode,
                 reset_budget=False,
             )
+            # Only add advisory context after inconclusive diagnostics. Never
+            # reinterpret a verified absence or a deterministic diagnosis.
+            if (trace.diagnosis_code or trace.agent_action
+                    or trace.failure_category in {"provider", "safety"}
+                    or (mode == "FAILURE" and failure_code != "DATABASE_ERROR")
+                    or self.tools.remaining_seconds() <= 0):
+                return trace
+            notes, ledger = await review_unresolved_recovery(
+                question=question, candidate=failed_sql, dialect=self.tools.schema.dialect,
+                columns={table.name: {col.name for col in table.columns}
+                         for table in self.tools.schema.tables if table.name in allowed_tables},
+                context={}, contract={}, stage="recovery",
+                diagnostics=[{"tool": tool.tool, "evidence_id": tool.evidence_id}
+                             for tool in trace.tool_calls[:8]],
+                timeout=self.tools.remaining_seconds(),
+                findings=[SemanticFinding(status="UNRESOLVED", code="RECOVERY_UNRESOLVED",
+                                          evidence="Existing diagnostics were inconclusive.")],
+            )
+            return trace.model_copy(update={
+                "evidence": [*trace.evidence, *[
+                    f"Unverified collaboration advice; do not change requirements: {note}"
+                    for note in notes[:5]
+                ]],
+                "call_ledger": [*trace.call_ledger, *ledger][:16],
+            })
 
         self.tools.begin_recovery()
         category = _failure_category(mode, failure_code, failure_message)
@@ -586,7 +638,7 @@ class RecoveryCoordinator:
                         }
                     ),
                     "tool_calls": [*calls, *trace.tool_calls],
-                    "call_ledger": model_ledger,
+                    "call_ledger": [*model_ledger, *trace.call_ledger][:16],
                     "evidence": [*agent_evidence, *trace.evidence],
                 }
             )

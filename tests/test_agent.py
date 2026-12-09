@@ -6,11 +6,13 @@ from typing import Literal
 import pytest
 
 from semantic_text2sql.agent import TextToSQLAgent
+from semantic_text2sql.crew_evidence import active_evidence_reviewer
 from semantic_text2sql.models import (
     CheckRequest,
     GenerateRequest,
     ModelProvider,
     SchemaInfo,
+    SemanticContract,
     StrategyHints,
     ValidationResult,
     VerifiedSchemaSnapshot,
@@ -69,6 +71,33 @@ def test_sql_only_generation_executes_read_only_query(registry) -> None:  # type
     assert result.accepted is True
     assert result.rows == [["Anna"], ["Luca"]]
     assert result.attempts[0].validation.code == "SQL_SAFETY_VALID"
+
+
+def test_review_feedback_reaches_governed_repair_only_for_rejected_sql(
+    registry,  # type: ignore[no-untyped-def]
+) -> None:
+    reviewed: list[str] = []
+
+    async def review(packet: str) -> tuple[list[str], list]:
+        reviewed.append(packet)
+        return ["Preserve the expected output alias."], []
+
+    model = FakeModel(["SELECT name FROM customers",
+                       "SELECT name AS expected FROM customers ORDER BY name"])
+    token = active_evidence_reviewer.set(review)
+    try:
+        result = asyncio.run(TextToSQLAgent(registry, model).generate(
+            GenerateRequest(db_id="shop", question="List customer names",
+                            semantic_contract=SemanticContract(required_output_aliases=["expected"]),
+                            execute=True, max_attempts=2),
+        ))
+    finally:
+        active_evidence_reviewer.reset(token)
+    assert len(reviewed) == 1 and "SELECT name FROM customers" in reviewed[0]
+    assert "Preserve the expected output alias" in (model.feedback[1] or "")
+    assert not result.attempts[0].validation.valid
+    assert result.accepted and result.columns == ["expected"]
+    assert result.rows == [["Anna"], ["Luca"]]
 
 
 def test_nonfinite_execution_is_not_accepted_and_remains_json_serializable(registry) -> None:  # type: ignore[no-untyped-def]

@@ -4023,6 +4023,7 @@ name = "semantic-text2sql-local"
 version = "0.5.0"
 source = { editable = "." }
 dependencies = [
+    { name = "crewai" },
     { name = "fastapi" },
     { name = "fastembed" },
     { name = "httpx" },
@@ -4037,9 +4038,6 @@ dependencies = [
 [package.optional-dependencies]
 bigquery = [
     { name = "google-cloud-bigquery" },
-]
-crew-advisory = [
-    { name = "crewai" },
 ]
 ml = [
     { name = "lightgbm" },
@@ -4072,7 +4070,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "crewai", marker = "extra == 'crew-advisory'", specifier = "==1.15.51" },
+    { name = "crewai", specifier = "==1.15.51" },
     { name = "fastapi", specifier = ">=0.116,<1" },
     { name = "fastembed", specifier = ">=0.7,<1" },
     { name = "google-cloud-bigquery", marker = "extra == 'bigquery'", specifier = ">=3,<4" },
@@ -4094,7 +4092,7 @@ requires-dist = [
     { name = "sqlglot", specifier = ">=27,<29" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.35,<1" },
 ]
-provides-extras = ["workflow-postgres", "crew-advisory", "ml", "mysql", "sqlserver", "snowflake", "bigquery"]
+provides-extras = ["workflow-postgres", "ml", "mysql", "sqlserver", "snowflake", "bigquery"]
 
 [package.metadata.requires-dev]
 dev = [
