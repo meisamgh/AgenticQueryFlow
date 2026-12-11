@@ -533,6 +533,10 @@ class TextToSQLService:
                 ),
                 allowed_tables=proposed_tables,
                 mode=review_mode,
+                existing_context={
+                    "row_count": generated.row_count, "columns": generated.columns,
+                    "truncated": generated.truncated,
+                },
                 specialist_columns={
                     table.casefold(): {column.casefold() for column in info.get("columns", {})}
                     for table, info in (generated.model_context or {}).get("tables", {}).items()

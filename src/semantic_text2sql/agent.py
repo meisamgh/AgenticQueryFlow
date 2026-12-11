@@ -497,6 +497,7 @@ class TextToSQLAgent:
                 )
             validation_latency_ms = round((perf_counter_ns() - validation_started) / 1_000_000)
             collaboration_notes: list[str] = []
+            candidate_ledger: list[CallLedgerEntry] = []
             collaboration_ledger: list[CallLedgerEntry] = grounding_ledger if number == 1 else []
             if number == 1 and not request.optimization_required:
                 collaboration_notes, candidate_ledger = await review_unresolved_recovery(
@@ -670,7 +671,8 @@ class TextToSQLAgent:
                     "and schema before use; never change user requirements:\n"
                     + "\n".join(collaboration_notes)
                 )
-            if number == 1 and request.max_attempts > 1:
+            if (number == 1 and request.max_attempts > 1
+                    and not (candidate_ledger or collaboration_notes)):
                 if progress:
                     progress("recovery")
                 recovery_trace = await RecoveryCoordinator(
@@ -681,6 +683,13 @@ class TextToSQLAgent:
                     failed_sql=sql,
                     failure_code=validation.code,
                     failure_message=validation.message,
+                    existing_context={
+                        "validation_code": validation.code,
+                        "semantic_findings": [
+                            item.model_dump() for item in validation.semantic_findings[:8]
+                        ],
+                    },
+                    specialist_columns=authorized_columns,
                     progress=progress,
                     allowed_tables=[table.name for table in retrieved_schema.tables],
                     completer=self.model,

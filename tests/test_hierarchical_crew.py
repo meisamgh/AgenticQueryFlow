@@ -178,6 +178,14 @@ def test_http_crew_repairs_candidate(
 
         async def complete_detailed(self, model: str, prompt: str) -> tuple[str, TokenUsage]:
             self.crew_calls += 1
+            if scenario == "absent":
+                assert "completed_tools" in prompt
+                return "Final Answer: " + json.dumps({
+                    "action": "INFORM", "diagnosis_code": "ZERO_RESULT",
+                    "diagnosis_summary": "No rows matched.", "confidence": 1,
+                    "claims": [], "evidence_ids": [], "repair_instruction": None,
+                    "requires_human_review": False,
+                }), TokenUsage()
             if scenario in {"mapping", "invalid_repair"}:
                 if self.crew_calls == 1:
                     return (
@@ -256,7 +264,8 @@ def test_http_crew_repairs_candidate(
         return
     if scenario == "absent":
         assert body["generation"]["accepted"] and body["generation"]["rows"] == []
-        assert assistant.crew_calls == 0 and len(generated) == 1
+        assert assistant.crew_calls == 1 and len(generated) == 1
+        assert body["generation"]["recovery"]["usage"]["database_probe_count"] == 0
         assert "Spain" in body["generation"]["sql"]
         return
     expected = original_execute(registry, "shop", generated[-1], max_rows=10)[1]

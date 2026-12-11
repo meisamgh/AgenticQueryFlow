@@ -385,14 +385,19 @@ class RecoveryTools:
         }
         calls = asyncio.Lock()
         seen: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+        cached: dict[tuple[str, tuple[tuple[str, str], ...]], SpecialistEvidence] = {}
 
         async def invoke(tool: str, args: dict[str, str]) -> SpecialistEvidence:
             async with calls:
                 key = (tool, tuple(sorted(args.items())))
+                if key in cached:
+                    return cached[key]
                 if key in seen or len(seen) >= 3 or self.remaining_seconds() <= 0:
                     raise ValueError("Specialist evidence limit reached or request repeated.")
                 seen.add(key)
-                return await run_diagnostic(run, tool, args)
+                observation = await run_diagnostic(run, tool, args)
+                cached[key] = observation
+                return observation
 
         def run(tool: str, args: dict[str, str]) -> SpecialistEvidence:
             finding: dict[str, Any]
@@ -787,45 +792,37 @@ class RecoveryCoordinator:
         progress: Callable[[str], None] | None = None,
         specialist_columns: dict[str, set[str]] | None = None,
         glossary: BusinessGlossary | None = None,
+        existing_context: dict[str, Any] | None = None,
     ) -> RecoveryTrace:
-        """Diagnose deterministically, then consult only the bounded CrewAI hierarchy."""
+        """Send available evidence to CrewAI without pre-running diagnostic queries."""
 
         async def diagnose_and_collaborate() -> RecoveryTrace:
             started = perf_counter()
-            if progress:
-                progress("recovery_checks")
-            trace = await run_diagnostic(
-                self.investigate,
-                question=question,
-                failed_sql=failed_sql,
-                failure_code=failure_code,
-                failure_message=failure_message,
-                allowed_tables=allowed_tables,
-                mode=mode,
-                reset_budget=False,
+            category = _failure_category(mode, failure_code, failure_message)
+            trace = RecoveryTrace(
+                mode=mode,  # type: ignore[arg-type]
+                failure_code=failure_code, failure_category=category,
+                evidence=[f"Failure {failure_code}: {failure_message[:500]}"],
+                usage=RecoveryUsage(max_database_probes=self.tools.max_database_probes,
+                                    max_recovery_ms=round(self.tools.max_recovery_seconds * 1000)),
             )
-            scoped_columns = _specialist_failure_scope(specialist_columns or {}, allowed_tables)
-            # Only add advisory context after inconclusive diagnostics. Never
-            # reinterpret a verified absence or a deterministic diagnosis.
-            mapping_gap = (
-                mode in {"ZERO_RESULT", "NULL_RESULT"} and bool(scoped_columns)
-                and trace.diagnosis_code in {"FILTER_NO_MATCH", "FILTER_VALUE_NOT_FOUND"}
-                and glossary is not None
-                and any(
-                    _verified_alias_candidate(
-                        failed_sql, self.tools.schema.dialect, question,
-                        glossary, table, column, alias,
-                    )
-                    for table, columns in scoped_columns.items() for column in columns
-                    for term in glossary.terms if f"{table}.{column}" in term.columns
-                    for alias in term.value_aliases
-                )
-            )
-            if ((trace.diagnosis_code and not mapping_gap) or trace.agent_action
-                    or trace.failure_category in {"provider", "safety"}
-                    or (mode == "FAILURE" and failure_code != "DATABASE_ERROR")
+            if (category in {"provider", "safety"}
+                    or (mode == "FAILURE" and category == "sql"
+                        and failure_code != "DATABASE_ERROR")
                     or self.tools.remaining_seconds() <= 0):
                 return trace
+            if active_evidence_reviewer.get() is None:
+                # Standalone callers and deployments without a recovery reviewer.
+                if progress:
+                    progress("recovery_checks")
+                return await run_diagnostic(
+                    self.investigate, question=question, failed_sql=failed_sql,
+                    failure_code=failure_code, failure_message=failure_message,
+                    allowed_tables=allowed_tables, mode=mode, reset_budget=False,
+                )
+            scoped_columns = _specialist_failure_scope(specialist_columns or {}, allowed_tables)
+            if progress:
+                progress("recovery_reasoning")
             observations: list[SpecialistEvidence] = []
             specialist_tool = self.tools.scoped_specialist(
                 question=question, candidate=failed_sql, columns=scoped_columns,
@@ -852,6 +849,18 @@ class RecoveryCoordinator:
                 authorized_columns={key: sorted(value) for key, value in scoped_columns.items()},
                 remaining_seconds=self.tools.remaining_seconds(),
                 remaining_probes=self.tools.max_database_probes - self.tools.database_probe_count,
+                remaining_model_calls=max(0, budget.max_model_calls - budget.model_calls)
+                if budget else None,
+                remaining_database_calls=max(0, budget.max_database_calls - budget.database_calls)
+                if budget else None,
+                glossary_mappings=[
+                    {"column": field, "aliases": dict(list(term.value_aliases.items())[:8])}
+                    for term in (glossary.terms if glossary else [])
+                    for field in term.columns
+                    if "." in field and field.rsplit(".", 1)[1].casefold() in
+                    scoped_columns.get(field.rsplit(".", 1)[0].casefold(), set())
+                    and term.value_aliases
+                ][:8],
             )
             decisions: list[CrewRecoveryDecision] = []
             decision_token = active_recovery_decision.set(decisions)
@@ -860,7 +869,8 @@ class RecoveryCoordinator:
                     question=question, candidate=failed_sql, dialect=self.tools.schema.dialect,
                     columns=scoped_columns, context={"relationships": relationships},
                     contract={}, stage="recovery",
-                    diagnostics=[packet.model_dump()], timeout=self.tools.remaining_seconds(),
+                    diagnostics=[packet.model_dump(), existing_context or {}],
+                    timeout=self.tools.remaining_seconds(),
                     specialist_tool=specialist_tool,
                     findings=[SemanticFinding(status="UNRESOLVED", code="RECOVERY_UNRESOLVED",
                                               evidence="Existing diagnostics were inconclusive.")],
@@ -887,8 +897,19 @@ class RecoveryCoordinator:
                     "repair_applicability": "SUPPORTED", "requires_human_review": False,
                     "verified_replacement_sql": replacements.pop(),
                 }
-            elif decision is not None and not trace.diagnosis_code:
-                update = {"agent_action": "ESCALATE", "requires_human_review": True}
+            elif (decision is not None and decision.action == "INFORM"
+                  and not decision.requires_human_review and not decision.claims
+                  and not decision.evidence_ids
+                  and not decision.repair_instruction and mode == "ZERO_RESULT"):
+                update = {
+                    "agent_action": "INFORM", "requires_human_review": False,
+                    "diagnosis_summary": "No rows matched the query; the cause was not verified.",
+                }
+            else:
+                update = {
+                    "agent_action": "ESCALATE", "requires_human_review": True,
+                    "diagnosis_summary": "Evidence did not establish a safe correction.",
+                }
             model_entries = [item for item in ledger if item.kind == "MODEL"]
             return trace.model_copy(update={
                 **update,

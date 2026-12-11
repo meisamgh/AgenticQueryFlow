@@ -50,6 +50,9 @@ class RecoveryEvidencePacket(BaseModel):
     authorized_columns: dict[str, list[str]]
     remaining_seconds: float
     remaining_probes: int
+    remaining_model_calls: int | None = None
+    remaining_database_calls: int | None = None
+    glossary_mappings: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class CrewRecoveryDecision(BaseModel):

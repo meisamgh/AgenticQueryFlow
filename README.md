@@ -74,9 +74,9 @@ The assistant never treats a successful SQL execution as proof that a business d
 **Evidence-triggered CrewAI review.** LangGraph remains the sole orchestrator.
 CrewAI is included in the install and enabled by default for eligible unresolved
 cases. Set `TEXT2SQL_CREW_RECOVERY_ENABLED=false` to opt out. It can consult scoped specialists on
-grounding, validation, or recovery findings. Recovery runs deterministic
-diagnostics first, then shares bounded evidence with the CrewAI manager when
-needed. There is no separate recovery model loop. A cited, live-verified mapping
+grounding, validation, or recovery findings. Recovery shares existing evidence
+with the CrewAI manager, who requests scoped diagnostics on demand.
+There is no separate recovery model loop. A cited, live-verified mapping
 can authorize a literal-only repair; inconclusive advice cannot authorize SQL.
 Its Data Expert can request
 fixed, authorized probes through the existing recovery executor; it has no

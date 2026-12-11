@@ -3,8 +3,9 @@ from typing import Any
 
 import pytest
 
+from semantic_text2sql.crew_evidence import active_evidence_reviewer
 from semantic_text2sql.glossary import BusinessGlossary
-from semantic_text2sql.recovery import RecoveryTools
+from semantic_text2sql.recovery import RecoveryCoordinator, RecoveryTools
 from semantic_text2sql.runtime import RequestBudget
 
 
@@ -26,8 +27,44 @@ def test_specialist_probes_are_bound_scoped_and_metered(registry: Any) -> None:
         })
         assert evidence.finding == {"exists": False}
         assert evidence.datasource == "shop" and budget.database_calls == 1
+        repeated = await inspect("exists", {
+            "table": "customers", "column": "country", "value": "Germany' OR 1=1 --",
+        })
+        assert repeated.evidence_id == evidence.evidence_id
+        assert budget.database_calls == 1
 
     asyncio.run(exercise())
+
+
+def test_crew_receives_context_before_any_diagnostic_probe(registry: Any) -> None:
+    import json
+
+    tools = RecoveryTools(registry, "shop", registry.inspect("shop"), None)
+    observed = False
+
+    async def reviewer(payload: str) -> Any:
+        nonlocal observed
+        observed = True
+        data = json.loads(payload)
+        assert tools.database_probe_count == 0
+        packet, context = data["evidence"]["diagnostics"]
+        assert packet["completed_tools"] == []
+        assert context == {"row_count": 0}
+        return [], []
+
+    token = active_evidence_reviewer.set(reviewer)
+    try:
+        trace = asyncio.run(RecoveryCoordinator(tools).ainvestigate(
+            question="Find customers in Germany",
+            failed_sql="SELECT name FROM customers WHERE country = 'Germany'",
+            failure_code="ZERO_RESULT", failure_message="No matching rows",
+            allowed_tables=["customers"], specialist_columns={"customers": {"country"}},
+            mode="ZERO_RESULT", existing_context={"row_count": 0},
+        ))
+    finally:
+        active_evidence_reviewer.reset(token)
+    assert observed and trace.agent_action == "ESCALATE"
+    assert trace.usage.database_probe_count == 0
 
 
 def test_ambiguous_value_mapping_is_rejected_without_database_probe(registry: Any) -> None:
