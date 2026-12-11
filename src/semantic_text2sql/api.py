@@ -1985,6 +1985,11 @@ def create_app(
                 else None
             ),
             optimization_required=operation == "OPTIMIZE",
+            previous_authorized_columns={
+                table.casefold(): {column.casefold() for column in info["columns"]}
+                for table, info in (previous.last_model_context or {}).get("tables", {}).items()
+                if isinstance(info, dict) and isinstance(info.get("columns"), dict)
+            } if operation == "CHECK_CORRECTNESS" and previous else None,
             correctness_review=operation == "CHECK_CORRECTNESS",
             progress=lambda stage: set_session_stage(request.session_id, stage),
         )

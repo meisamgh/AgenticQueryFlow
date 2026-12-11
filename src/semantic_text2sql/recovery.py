@@ -142,6 +142,36 @@ def _specialist_failure_scope(
     return {table: fields for table, fields in columns.items() if table.casefold() in allowed}
 
 
+def _verified_specialist_fact(
+    claim: RecoveryClaim, observation: SpecialistEvidence,
+) -> str | None:
+    """Render only the fact actually established, never model-authored causality."""
+    data = observation.finding
+    table, column = claim.table, claim.column
+    if (claim.claim_type == "SCHEMA_FACT" and observation.tool == "column_metadata"
+            and (table, column, claim.value) ==
+            (observation.table, observation.column, data.get("type"))):
+        return f"The authorized column {table}.{column} has type {claim.value}."
+    if claim.claim_type == "METRIC_DEFINITION" and observation.tool == "definitions":
+        for metric in data.get("approved_metrics", []):
+            if (claim.metric_id, table, claim.value) == (
+                metric["id"], metric["source_relation"], metric["formula"],
+            ):
+                return f"The approved formula for {claim.metric_id} is {claim.value}."
+    if (table, column) != (observation.table, observation.column):
+        return None
+    aggregate = data.get("aggregate")
+    if not isinstance(aggregate, list) or len(aggregate) != 1:
+        return None
+    count = aggregate[0]
+    if type(count) is not int or count < 0:
+        return None
+    if (claim.claim_type == "FILTER_MISMATCH" and observation.tool == "selectivity"
+            and count == 0 and claim.value == data.get("value")):
+        return f"No rows in {table} match {column} = {claim.value!r} in the exact probe."
+    return None
+
+
 class RecoveryTools:
     """Capability-scoped tools; the model never receives a database connection."""
 
@@ -414,9 +444,13 @@ class RecoveryTools:
                          "source_relation": metric["source_relation"]}
                         for metric in result.get("metrics", [])
                         if metric.get("required_fields")
-                        and all(field.rsplit(".", 1)[-1] in scope.get(
-                            metric["source_relation"], set())
-                            for field in metric["required_fields"])
+                        and all(
+                            field.rsplit(".", 1)[-1] in scope.get(
+                                field.rsplit(".", 1)[0] if "." in field
+                                else metric["source_relation"], set(),
+                            )
+                            for field in metric["required_fields"]
+                        )
                     ]
                     # Do not expose a free-form formula from a partially authorized relation.
                     complete = {
@@ -455,7 +489,10 @@ class RecoveryTools:
                 return observation
             if column not in scope.get(table, set()):
                 raise ValueError("Column is outside the verified specialist scope.")
-            if tool == "resolve_filter_value":
+            if tool == "column_metadata":
+                metadata = self.inspect_schema_rich([table], {table: [column]})
+                finding = {"type": metadata["tables"][table]["columns"][column]["type"]}
+            elif tool == "resolve_filter_value":
                 value = args.get("value", "")
                 mapped = _verified_alias_candidate(candidate, self.schema.dialect, question,
                                                    glossary, table, column, value)
@@ -482,11 +519,13 @@ class RecoveryTools:
                 ):
                     raise ValueError("Temporal coverage requires a profiled temporal column.")
                 finding = self.specialist_probe(table, column, tool, value)
-                if tool == "exists":
+                if tool in {"exists", "selectivity"}:
                     finding = {**finding, "value": value}
             observation = SpecialistEvidence(
-                specialist="Data Expert", tool=tool, datasource=self.db_id,
-                source="bounded live database probe", table=table, column=column, finding=finding,
+                specialist="Schema Expert" if tool == "column_metadata" else "Data Expert",
+                tool=tool, datasource=self.db_id,
+                source="authorized schema snapshot" if tool == "column_metadata"
+                else "bounded live database probe", table=table, column=column, finding=finding,
             )
             findings.append(observation)
             # The revised SQL stays in the server-side policy, not the model or event store.
@@ -888,12 +927,22 @@ class RecoveryCoordinator:
                 for item in observations if item.tool == "exists"
             ]
             claims = _validated_claims(
-                [claim.model_dump() for claim in decision.claims] if decision else [],
+                [claim.model_dump() for claim in decision.claims
+                 if claim.claim_type in {"VALUE_EXISTS", "VALUE_ABSENT"}] if decision else [],
                 exact, require_tool_evidence=True,
             )
+            fact_claims: list[RecoveryClaim] = []
+            by_id = {item.evidence_id: item for item in observations}
+            for claim in decision.claims if decision else []:
+                facts = {
+                    _verified_specialist_fact(claim, by_id[identity])
+                    for identity in claim.evidence_ids if identity in by_id
+                }
+                if (set(claim.evidence_ids) <= by_id.keys()
+                        and len(facts) == 1 and None not in facts):
+                    fact_claims.append(claim.model_copy(update={"statement": next(iter(facts))}))
             supported_claims = (
-                decision is not None and len(claims) == len(decision.claims)
-                and all(claim.claim_type in {"VALUE_EXISTS", "VALUE_ABSENT"} for claim in claims)
+                decision is not None and len(claims) + len(fact_claims) == len(decision.claims)
                 and all(any(
                     item["evidence_id"] in claim.evidence_ids
                     and item["result"]["value"] == claim.value
@@ -936,6 +985,15 @@ class RecoveryCoordinator:
                     "repair_instruction": "Apply the verified literal-only filter correction.",
                     "repair_applicability": "SUPPORTED", "requires_human_review": False,
                     "verified_replacement_sql": replacements.pop(),
+                }
+            elif (decision is not None and decision.action == "INFORM" and supported_claims
+                  and valid_citations and fact_claims and not claims
+                  and not decision.requires_human_review and not decision.repair_instruction):
+                update = {
+                    "agent_action": "INFORM", "requires_human_review": False,
+                    "diagnosis_code": "VERIFIED_OBSERVATION",
+                    "diagnosis_summary": " ".join(claim.statement for claim in fact_claims)[:1000],
+                    "claims": fact_claims,
                 }
             elif (decision is not None and decision.action == "INFORM" and supported_claims
                   and valid_citations and absent is not None and not decision.requires_human_review

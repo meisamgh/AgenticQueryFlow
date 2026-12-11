@@ -802,7 +802,15 @@ class ConversationalAnalyticsAgent:
             return [], []
         from hashlib import sha256
 
+        from semantic_text2sql.dialects import DatabaseDialect
+        from semantic_text2sql.validator import normalize_sql
+
         payload = json.loads(packet)
+        candidate = payload.get("candidate_sql")
+        if isinstance(candidate, str) and candidate.strip():
+            payload["candidate_sql"] = normalize_sql(
+                candidate, dialect=cast(DatabaseDialect, payload["dialect"]),
+            )
         # Budget counters change as calls are spent; they are not new evidence.
         for observation in payload.get("evidence", {}).get("diagnostics", []):
             for key in ("remaining_seconds", "remaining_probes", "remaining_model_calls",
@@ -811,7 +819,6 @@ class ConversationalAnalyticsAgent:
         identity = sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
         if identity in self._reviewed_candidates:
             return [], []
-        self._reviewed_candidates.add(identity)
 
         async def record(event: dict[str, Any]) -> None:
             if self.workflow_journal and self._durable_id:
@@ -822,6 +829,10 @@ class ConversationalAnalyticsAgent:
             record_event=record if self._durable_id else None, evidence=packet,
             require_durable=self._durable_id is not None,
         )
+        from semantic_text2sql.crew_evidence import active_recovery_decision
+
+        if notes or active_recovery_decision.get():
+            self._reviewed_candidates.add(identity)
         return notes, ledger
 
     async def _record_workflow(self, run_id: str, status: str) -> None:

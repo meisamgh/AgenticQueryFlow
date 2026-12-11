@@ -227,6 +227,11 @@ async def consult(
                 """Retrieve authoritative relationships from the current local graph."""
                 return investigate("relationships")
 
+            @tool("Inspect authorized column")
+            def inspect_authorized_column(table: str, column: str) -> str:
+                """Return a citeable type fact from the authorized schema snapshot."""
+                return investigate("column_metadata", table=table, column=column)
+
             @tool("Find approved business definitions")
             def find_definitions() -> str:
                 """Retrieve definitions scoped to the original question and authorized schema."""
@@ -305,7 +310,9 @@ async def consult(
                       max_iter=2, max_retry_limit=0, allow_delegation=False),
                 Agent(role="Schema Expert", goal="Identify required schema evidence",
                       backstory="Report gaps; never infer a verified relationship.", llm=llm,
-                      tools=[read_schema, *([find_relationships] if specialist_tool else [])]
+                      tools=[read_schema, *(
+                          [find_relationships, inspect_authorized_column] if specialist_tool else []
+                      )]
                       if evidence else [],
                       max_iter=2, max_retry_limit=0, allow_delegation=False),
                 Agent(role="SQL Generator", goal="Advise on a grounded SQL strategy",

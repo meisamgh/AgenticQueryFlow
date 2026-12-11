@@ -10,8 +10,37 @@ from semantic_text2sql.crew_evidence import (
     active_specialist_tool,
 )
 from semantic_text2sql.glossary import BusinessGlossary
-from semantic_text2sql.recovery import RecoveryCoordinator, RecoveryTools
+from semantic_text2sql.models import RecoveryClaim
+from semantic_text2sql.recovery import RecoveryCoordinator, RecoveryTools, _verified_specialist_fact
 from semantic_text2sql.runtime import RequestBudget
+
+
+def test_schema_and_filter_facts_match_exact_observation(registry: Any) -> None:
+    budget = RequestBudget(10)
+    tools = RecoveryTools(registry, "shop", registry.inspect("shop"), None, budget=budget)
+    inspect = tools.scoped_specialist(
+        question="Find residents", candidate="", glossary=None, findings=[],
+        columns={"customers": {"country"}},
+    )
+
+    async def verify() -> None:
+        args = {"table": "customers", "column": "country"}
+        schema = await inspect("column_metadata", args)
+        claim = RecoveryClaim(
+            claim_type="SCHEMA_FACT", statement="untrusted prose", table="customers",
+            column="country", value=schema.finding["type"], evidence_ids=[schema.evidence_id],
+        )
+        assert _verified_specialist_fact(claim, schema) != claim.statement
+        assert _verified_specialist_fact(claim, schema) is not None
+        assert budget.database_calls == 0
+        count = await inspect("selectivity", {**args, "value": "Spain"})
+        mismatch = claim.model_copy(update={"claim_type": "FILTER_MISMATCH", "value": "Spain"})
+        assert _verified_specialist_fact(mismatch, count) is not None
+        wrong = mismatch.model_copy(update={"value": "Germany"})
+        assert _verified_specialist_fact(wrong, count) is None
+        assert budget.database_calls == 1
+
+    asyncio.run(verify())
 
 
 @pytest.mark.parametrize("invented", [False, True])

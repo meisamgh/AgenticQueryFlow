@@ -672,7 +672,7 @@ class TextToSQLAgent:
                     + "\n".join(collaboration_notes)
                 )
             if (number == 1 and request.max_attempts > 1
-                    and not (candidate_ledger or collaboration_notes)):
+                    and not collaboration_notes):
                 if progress:
                     progress("recovery")
                 recovery_trace = await RecoveryCoordinator(

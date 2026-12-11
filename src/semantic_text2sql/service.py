@@ -112,6 +112,7 @@ class TextToSQLService:
         previous_intent: SemanticContract | None = None,
         previous_sql: str | None = None,
         previous_approved_tables: list[str] | None = None,
+        previous_authorized_columns: dict[str, set[str]] | None = None,
         optimization_required: bool = False,
         correctness_review: bool = False,
         progress: Callable[[str], None] | None = None,
@@ -147,7 +148,11 @@ class TextToSQLService:
                 allowed_tables=previous_approved_tables or [table.name for table in schema.tables],
                 mode="CORRECTNESS",
                 specialist_columns={
-                    table.name.casefold(): {column.name.casefold() for column in table.columns}
+                    table.name.casefold(): {
+                        column.name.casefold() for column in table.columns
+                        if column.name.casefold() in
+                        (previous_authorized_columns or {}).get(table.name.casefold(), set())
+                    }
                     for table in schema.tables
                     if previous_approved_tables and table.name in previous_approved_tables
                 },
