@@ -791,8 +791,6 @@ class ConversationalAnalyticsAgent:
         assert self._request is not None and self._budget is not None
         if os.getenv("TEXT2SQL_CREW_RECOVERY_ENABLED", "true").casefold() != "true":
             return [], []
-        if self._budget.max_model_calls - self._budget.model_calls < 7:
-            return [], []
         from semantic_text2sql.crew_advisory import consult
 
         provider = os.getenv("TEXT2SQL_ASSISTANT_PROVIDER") or self._request.provider
@@ -806,6 +804,15 @@ class ConversationalAnalyticsAgent:
         from semantic_text2sql.validator import normalize_sql
 
         payload = json.loads(packet)
+        remaining = self._budget.max_model_calls - self._budget.model_calls
+        # Recovery can make a single evidence-based decision. Keep two calls
+        # available for governed regeneration and conversational completion.
+        allowance = min(5, remaining - 2)
+        if allowance < (1 if payload.get("stage") == "recovery" else 5):
+            return [], [CallLedgerEntry(
+                component="crew_advisory", kind="TOOL", status="FAILED",
+                validation_issues=["INSUFFICIENT_MODEL_BUDGET"],
+            )]
         candidate = payload.get("candidate_sql")
         if isinstance(candidate, str) and candidate.strip():
             payload["candidate_sql"] = normalize_sql(
@@ -828,6 +835,7 @@ class ConversationalAnalyticsAgent:
             packet, completer, provider, model, self._budget, hierarchical=True,
             record_event=record if self._durable_id else None, evidence=packet,
             require_durable=self._durable_id is not None,
+            max_model_calls=allowance,
         )
         from semantic_text2sql.crew_evidence import active_recovery_decision
 

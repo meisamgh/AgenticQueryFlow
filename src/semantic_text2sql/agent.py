@@ -499,6 +499,7 @@ class TextToSQLAgent:
             collaboration_notes: list[str] = []
             candidate_ledger: list[CallLedgerEntry] = []
             collaboration_ledger: list[CallLedgerEntry] = grounding_ledger if number == 1 else []
+            advisory_validation_code = validation.code
             if number == 1 and not request.optimization_required:
                 collaboration_notes, candidate_ledger = await review_unresolved_recovery(
                     question=request.question, candidate=sql, dialect=request.dialect,
@@ -672,7 +673,7 @@ class TextToSQLAgent:
                     + "\n".join(collaboration_notes)
                 )
             if (number == 1 and request.max_attempts > 1
-                    and not collaboration_notes):
+                    and (not collaboration_notes or validation.code != advisory_validation_code)):
                 if progress:
                     progress("recovery")
                 recovery_trace = await RecoveryCoordinator(

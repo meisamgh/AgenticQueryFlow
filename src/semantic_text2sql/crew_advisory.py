@@ -47,6 +47,7 @@ async def consult(
     record_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     evidence: str | None = None,
     require_durable: bool = True,
+    max_model_calls: int | None = None,
 ) -> tuple[list[str], TokenUsage, list[CallLedgerEntry]]:
     entries: list[CallLedgerEntry] = []
     usages: list[TokenUsage] = []
@@ -381,7 +382,9 @@ async def consult(
                 if require_durable and budget.durable_reserve is None:
                     raise RuntimeError("Hierarchical collaboration requires a durable budget")
                 await budget.reserve("collaboration")
-            with model_call_cap(budget, 5 if hierarchical else 3):
+            ceiling = 5 if hierarchical else 3
+            with model_call_cap(budget, min(ceiling, max_model_calls)
+                                if max_model_calls is not None else ceiling):
                 notes = await asyncio.wait_for(run_crew(run), timeout=time_left())
         except Exception as exc:
             entries.append(CallLedgerEntry(

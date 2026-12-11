@@ -5,6 +5,7 @@ import pytest
 
 from semantic_text2sql.crew_evidence import (
     CrewRecoveryDecision,
+    SpecialistEvidence,
     active_evidence_reviewer,
     active_recovery_decision,
     active_specialist_tool,
@@ -13,6 +14,35 @@ from semantic_text2sql.glossary import BusinessGlossary
 from semantic_text2sql.models import RecoveryClaim
 from semantic_text2sql.recovery import RecoveryCoordinator, RecoveryTools, _verified_specialist_fact
 from semantic_text2sql.runtime import RequestBudget
+
+
+def test_join_and_null_claims_report_only_observed_facts() -> None:
+    nulls = SpecialistEvidence(
+        specialist="Data Expert", tool="nulls", datasource="shop", source="live probe",
+        table="orders", column="amount", finding={"aggregate": [3]},
+    )
+    claim = RecoveryClaim(
+        claim_type="NULL_CAUSE", table="orders", column="amount", value="3",
+        statement="The join caused NULLs.", evidence_ids=[nulls.evidence_id],
+    )
+    fact = _verified_specialist_fact(claim, nulls)
+    assert fact is not None and "does not establish why" in fact
+    assert _verified_specialist_fact(claim.model_copy(update={"value": "4"}), nulls) is None
+
+    relationships = SpecialistEvidence(
+        specialist="Schema Expert", tool="relationships", datasource="shop", source="catalog",
+        finding={"relationships": [{
+            "source": "table:orders", "target": "table:customers", "authoritative": True,
+            "facts": {"child_columns": ["customer_id"], "parent_columns": ["id"]},
+        }]},
+    )
+    join = RecoveryClaim(
+        claim_type="JOIN_EFFECT", table="orders", column="customer_id", value="customers.id",
+        statement="The join duplicated results.", evidence_ids=[relationships.evidence_id],
+    )
+    fact = _verified_specialist_fact(join, relationships)
+    assert fact is not None and "does not establish the effect" in fact
+    assert _verified_specialist_fact(join, nulls) is None
 
 
 def test_schema_and_filter_facts_match_exact_observation(registry: Any) -> None:

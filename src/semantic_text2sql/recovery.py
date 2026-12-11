@@ -158,6 +158,18 @@ def _verified_specialist_fact(
                 metric["id"], metric["source_relation"], metric["formula"],
             ):
                 return f"The approved formula for {claim.metric_id} is {claim.value}."
+    if claim.claim_type == "JOIN_EFFECT" and observation.tool == "relationships":
+        for edge in data.get("relationships", []):
+            source = edge["source"].removeprefix("table:")
+            target = edge["target"].removeprefix("table:")
+            child = edge["facts"].get("child_columns", [])
+            parent = edge["facts"].get("parent_columns", [])
+            if (edge.get("authoritative") and child == [column] and len(parent) == 1
+                    and table == source and claim.value == f"{target}.{parent[0]}"):
+                return (
+                    f"The approved relationship links {source}.{column} to {claim.value}. "
+                    "This does not establish the effect of the executed join on row counts."
+                )
     if (table, column) != (observation.table, observation.column):
         return None
     aggregate = data.get("aggregate")
@@ -166,6 +178,12 @@ def _verified_specialist_fact(
     count = aggregate[0]
     if type(count) is not int or count < 0:
         return None
+    if (claim.claim_type == "NULL_CAUSE" and observation.tool == "nulls"
+            and count > 0 and claim.value == str(count)):
+        return (
+            f"The bounded probe counted {count} NULL values in {table}.{column}. "
+            "This does not establish why the query result was NULL."
+        )
     if (claim.claim_type == "FILTER_MISMATCH" and observation.tool == "selectivity"
             and count == 0 and claim.value == data.get("value")):
         return f"No rows in {table} match {column} = {claim.value!r} in the exact probe."
