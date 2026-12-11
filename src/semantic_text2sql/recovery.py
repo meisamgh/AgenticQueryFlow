@@ -173,6 +173,15 @@ def _scoped_recovery_contract(
                     for item in metric.mandatory_filters)
         )
 
+    relationships = [
+        edge for edge in (contract.kpi_grounding.required_relationships
+                          if contract.kpi_grounding else [])
+        if edge.get("provenance") == "approved_catalog"
+        and all(
+            edge.get(key) and all(authorized(col, str(edge.get(table, ""))) for col in edge[key])
+            for key, table in (("child_columns", "child_table"), ("parent_columns", "parent_table"))
+        )
+    ]
     return {
         "aggregation": contract.aggregation,
         "requires_grouping": contract.requires_grouping,
@@ -180,6 +189,7 @@ def _scoped_recovery_contract(
         "requires_ordering": contract.requires_ordering,
         "limit": contract.limit,
         "required_output_aliases": contract.required_output_aliases,
+        "required_relationships": relationships,
         **{key: [field for field in getattr(contract, key) if authorized(field)]
            for key in ("required_columns", "input_grain", "output_grain", "grain")},
         **{key: [item.model_dump(mode="json") for item in getattr(contract, key)
@@ -251,6 +261,130 @@ def _approved_aggregate_repair(
     return replacement
 
 
+def _approved_filter_repair(
+    sql: str, schema: SchemaInfo, contract: SemanticContract,
+    columns: dict[str, set[str]], claim: RecoveryClaim,
+) -> str | None:
+    """Append one missing, explicitly mandatory catalog equality; replace nothing."""
+    if claim.claim_type != "METRIC_DEFINITION" or contract.ambiguities:
+        return None
+    metrics = [item for item in contract.approved_metrics
+               if (item.id, item.source_relation, item.formula) ==
+               (claim.metric_id, claim.table, claim.value)]
+    if len(metrics) != 1 or len(metrics[0].mandatory_filters) != 1:
+        return None
+    metric = metrics[0]
+    required = metric.mandatory_filters[0]
+    if (required not in contract.mandatory_metric_filters or required.operator != "="
+            or type(required.value) not in {str, int}):
+        return None
+    parts = required.operand.split(".")
+    if len(parts) != 2 or parts[0] != metric.source_relation:
+        return None
+    dialect = schema.dialect
+
+    def safe(candidate: str) -> bool:
+        return validate_sql(candidate, schema, dialect=dialect, allowed_tables=set(columns),
+                            allowed_columns=columns).valid
+
+    if not safe(sql):
+        return None
+    tree = parse_one(sql, read=dialect)
+    if not isinstance(tree, exp.Select) or any(
+        tree.find(kind) for kind in (exp.Join, exp.Subquery, exp.CTE, exp.Window)
+    ):
+        return None
+    sources = list(tree.find_all(exp.Table))
+    if len(sources) != 1 or sources[0].name != metric.source_relation:
+        return None
+    failures = [item for item in validate_sql_semantics(sql, contract, dialect=dialect)
+                if item.status != "PASS"]
+    if (not failures or any(item.code != "REQUIRED_FILTER_VALUE_MISSING"
+                            or item.status != "FAIL" for item in failures)):
+        return None
+    where = tree.args.get("where")
+    if where and any(col.name.casefold() == parts[1].casefold()
+                     for col in where.find_all(exp.Column)):
+        return None
+    predicate = exp.EQ(
+        this=exp.column(parts[1], table=sources[0].alias_or_name),
+        expression=exp.convert(required.value),
+    )
+    replacement = tree.where(predicate, append=True, copy=False).sql(dialect=dialect)
+    if not safe(replacement) or any(
+        item.status != "PASS" for item in validate_sql_semantics(
+            replacement, contract, dialect=dialect,
+        )
+    ):
+        return None
+    return replacement
+
+
+def _approved_join_repair(
+    sql: str, schema: SchemaInfo, contract: SemanticContract,
+    columns: dict[str, set[str]], claim: RecoveryClaim,
+) -> str | None:
+    grounding = contract.kpi_grounding
+    if claim.claim_type != "JOIN_EFFECT" or grounding is None:
+        return None
+    if (grounding.join_status != "CONNECTED" or len(grounding.required_relationships) != 1
+            or contract.ambiguities):
+        return None
+    edge = grounding.required_relationships[0]
+    child, parent = edge.get("child_table"), edge.get("parent_table")
+    keys, parent_keys = edge.get("child_columns"), edge.get("parent_columns")
+    if (edge.get("provenance") != "approved_catalog"
+            or edge.get("cardinality") != "many_to_one" or keys != [claim.column]
+            or child != claim.table or not isinstance(parent_keys, list)
+            or len(parent_keys) != 1 or claim.value != f"{parent}.{parent_keys[0]}"):
+        return None
+    parent_table = next((item for item in schema.tables if item.name == parent), None)
+    if (parent_table is None
+            or [c.name for c in parent_table.columns if c.primary_key] != parent_keys):
+        return None
+    dialect = schema.dialect
+    def safe(candidate: str) -> bool:
+        return validate_sql(candidate, schema, dialect=dialect, allowed_tables=set(columns),
+                            allowed_columns=columns).valid
+
+    if not safe(sql):
+        return None
+    tree = parse_one(sql, read=dialect)
+    if not isinstance(tree, exp.Select) or any(
+        tree.find(kind) for kind in (exp.Subquery, exp.CTE, exp.Window, exp.SetOperation)
+    ):
+        return None
+    source = tree.args.get("from_")
+    left = source.this if isinstance(source, exp.From) else None
+    joins = tree.args.get("joins") or []
+    if not isinstance(left, exp.Table) or left.name != child or len(joins) != 1:
+        return None
+    join = joins[0]
+    right, predicate = join.this, join.args.get("on")
+    if (not isinstance(right, exp.Table) or right.name != parent
+            or left.alias_or_name == right.alias_or_name or join.side not in {"", "LEFT"}
+            or join.kind not in {"", "INNER", "OUTER"} or not isinstance(predicate, exp.EQ)
+            or not isinstance(predicate.left, exp.Column)
+            or not isinstance(predicate.right, exp.Column)
+            or {predicate.left.table, predicate.right.table}
+            != {left.alias_or_name, right.alias_or_name}):
+        return None
+    if not any(item.code == "KPI_JOIN_KEYS_INCOMPLETE" and item.status == "FAIL"
+               for item in validate_sql_semantics(sql, contract, dialect=dialect)):
+        return None
+    join.set("on", exp.EQ(
+        this=exp.column(str(claim.column), table=left.alias_or_name),
+        expression=exp.column(parent_keys[0], table=right.alias_or_name),
+    ))
+    replacement = tree.sql(dialect=dialect)
+    if not safe(replacement) or any(
+        item.status != "PASS" for item in validate_sql_semantics(replacement, contract,
+                                                                dialect=dialect)
+    ):
+        return None
+    return replacement
+
+
 def _verified_specialist_fact(
     claim: RecoveryClaim, observation: SpecialistEvidence,
 ) -> str | None:
@@ -293,6 +427,17 @@ def _verified_specialist_fact(
                 f"The join excluded {data['before_rows'] - data['retained_keys']} "
                 f"filtered {table} records."
             )
+        if claim.value == "LEFT_ROWS_UNMATCHED" and data.get("unmatched_rows", 0) > 0:
+            return f"The left join emitted {data['unmatched_rows']} rows with no right match."
+    if (claim.claim_type == "NULL_CAUSE" and observation.tool == "join_grain"
+            and claim.value == "UNMATCHED_RIGHT_KEY"
+            and (table, column) == (data.get("right_table"), data.get("right_key"))
+            and data.get("unmatched_rows", 0) > 0):
+        return (
+            f"The left join introduced NULLs in {table}.{column} for "
+            f"{data['unmatched_rows']} unmatched output rows. "
+            "This does not prove that any final calculation became NULL."
+        )
     if claim.claim_type == "NULL_CAUSE" and observation.tool == "aggregate_inputs":
         if (table, column, claim.value) == (
             observation.table, observation.column, "EMPTY_INPUT",
@@ -302,6 +447,11 @@ def _verified_specialist_fact(
             observation.table, observation.column, "ALL_INPUTS_NULL",
         ) and data.get("input_rows", 0) > 0 and data.get("non_null_inputs") == 0:
             return f"Every input to the aggregate was NULL in {table}.{column}."
+    if (claim.claim_type == "NULL_CAUSE" and observation.tool == "division_inputs"
+            and (table, column, claim.value) ==
+            (observation.table, observation.column, "ZERO_DENOMINATOR")
+            and data.get("input_rows", 0) > 0 and data.get("denominator") == 0):
+        return "The filtered denominator was zero, so NULLIF made the ratio NULL."
     if (table, column) != (observation.table, observation.column):
         return None
     aggregate = data.get("aggregate")
@@ -644,7 +794,7 @@ class RecoveryTools:
                 finding = {"type": metadata["tables"][table]["columns"][column]["type"]}
             elif tool == "join_grain":
                 finding = self._join_grain(candidate, table, column, scope)
-            elif tool == "aggregate_inputs":
+            elif tool in {"aggregate_inputs", "division_inputs"}:
                 if not validate_sql(
                     candidate, self.schema, dialect=self.schema.dialect,
                     allowed_tables=set(scope), allowed_columns=scope,
@@ -659,12 +809,24 @@ class RecoveryTools:
                         or tree.find(exp.Subquery)):
                     raise ValueError("This diagnostic requires a direct scalar aggregate.")
                 aggregate = tree.expressions[0].unalias()
+                if tool == "division_inputs":
+                    denominator = aggregate.expression
+                    if (not isinstance(aggregate, exp.Div)
+                            or not isinstance(denominator, exp.Nullif)
+                            or not isinstance(denominator.expression, exp.Literal)
+                            or denominator.expression.is_string
+                            or denominator.expression.this != "0"
+                            or not isinstance(denominator.this, exp.Sum)):
+                        raise ValueError("Expected a ratio guarded by NULLIF(aggregate, 0).")
+                    aggregate = denominator.this
                 if (not isinstance(aggregate, (exp.Sum, exp.Avg, exp.Min, exp.Max))
                         or not isinstance(aggregate.this, exp.Column)
                         or aggregate.this.name != column):
                     raise ValueError("The column is not the scalar aggregate input.")
                 tree.set("expressions", [
-                    exp.Count(this=exp.Star()), exp.Count(this=aggregate.this.copy()),
+                    exp.Count(this=exp.Star()),
+                    aggregate.copy() if tool == "division_inputs"
+                    else exp.Count(this=aggregate.this.copy()),
                 ])
                 tree.set("order", None)
                 tree.set("limit", None)
@@ -674,9 +836,13 @@ class RecoveryTools:
                 )
                 rows = result["rows"]
                 if (result["truncated"] or len(rows) != 1 or len(rows[0]) != 2
-                        or not all(type(count) is int for count in rows[0])):
+                        or type(rows[0][0]) is not int
+                        or (tool == "aggregate_inputs" and type(rows[0][1]) is not int)):
                     raise ValueError("Aggregate input counts were unavailable.")
-                finding = {"input_rows": rows[0][0], "non_null_inputs": rows[0][1]}
+                finding = {
+                    "input_rows": rows[0][0],
+                    ("denominator" if tool == "division_inputs" else "non_null_inputs"): rows[0][1],
+                }
             elif tool == "resolve_filter_value":
                 value = args.get("value", "")
                 mapped = _verified_alias_candidate(candidate, self.schema.dialect, question,
@@ -723,7 +889,7 @@ class RecoveryTools:
 
     def _join_grain(
         self, candidate: str, table: str, column: str, scope: dict[str, set[str]],
-    ) -> dict[str, int]:
+    ) -> dict[str, Any]:
         """Measure the effect of one join on the filtered left primary-key grain."""
         dialect = self.schema.dialect
         if not validate_sql(candidate, self.schema, dialect=dialect, allowed_tables=set(scope),
@@ -766,6 +932,23 @@ class RecoveryTools:
 
         before = tree.copy()
         before.set("joins", None)
+        unmatched_key: tuple[str, str] | None = None
+        if joins[0].side == "LEFT":
+            right = joins[0].this
+            right_info = next((item for item in self.schema.tables if item.name == right.name),
+                              None)
+            right_keys = [
+                item.name for item in right_info.columns if item.primary_key and (
+                    item.nullable is False
+                )
+            ] if right_info else []
+            if len(right_keys) == 1 and right_keys[0] in scope.get(right.name, set()):
+                # Count a verified non-null right key: NULL here means no match.
+                tree.select(exp.Count(this=exp.column(
+                    right_keys[0], table=right.alias_or_name, quoted=True,
+                )), append=True, copy=False)
+                before.select(exp.Literal.number(0), append=True, copy=False)
+                unmatched_key = (right.name, right_keys[0])
         before.select(exp.Literal.number(0), append=True, copy=False)
         tree.select(exp.Literal.number(1), append=True, copy=False)
         # One statement gives both counts the same database snapshot.
@@ -775,16 +958,21 @@ class RecoveryTools:
         )
         rows = result["rows"]
         if (result["truncated"] or len(rows) != 2 or any(
-            len(row) != 3 or not all(type(value) is int for value in row) for row in rows
+            len(row) != len(tree.expressions) or not all(type(value) is int for value in row)
+            for row in rows
         )):
             raise ValueError("Join counts were unavailable.")
-        phases = {row[2]: row for row in rows}
+        phases = {row[-1]: row for row in rows}
         if phases.keys() != {0, 1}:
             raise ValueError("Join count phases were unavailable.")
-        return {
+        counts: dict[str, Any] = {
             "before_rows": int(phases[0][0]), "joined_rows": int(phases[1][0]),
             "retained_keys": int(phases[1][1]),
         }
+        if unmatched_key is not None:
+            counts["unmatched_rows"] = counts["joined_rows"] - int(phases[1][2])
+            counts["right_table"], counts["right_key"] = unmatched_key
+        return counts
 
     def inspect_profiles(self, tables: list[str]) -> list[dict[str, Any]]:
         if self.profile is None:
@@ -1102,6 +1290,7 @@ class RecoveryCoordinator:
                     or (mode == "FAILURE" and category == "sql"
                         and failure_code not in {
                             "DATABASE_ERROR", "APPROVED_METRIC_INPUT_MISMATCH",
+                            "KPI_JOIN_KEYS_INCOMPLETE",
                         })
                     or self.tools.remaining_seconds() <= 0):
                 return trace
@@ -1231,12 +1420,22 @@ class RecoveryCoordinator:
                             if item.tool == "resolve_filter_value"
                             and "replacement_sql" in item.finding}
             metric_repair = None
+            join_repair = None
+            filter_repair = None
             if (decision is not None and decision.action == "REPAIR" and supported_claims
                     and valid_citations and not decision.requires_human_review
                     and self.tools.remaining_seconds() > 0 and not replacements
                     and semantic_contract is not None and len(fact_claims) == 1
                     and set(fact_claims[0].evidence_ids) <= set(decision.evidence_ids)):
                 metric_repair = _approved_aggregate_repair(
+                    failed_sql, self.tools.schema, semantic_contract, scoped_columns,
+                    fact_claims[0],
+                )
+                join_repair = _approved_join_repair(
+                    failed_sql, self.tools.schema, semantic_contract, scoped_columns,
+                    fact_claims[0],
+                )
+                filter_repair = _approved_filter_repair(
                     failed_sql, self.tools.schema, semantic_contract, scoped_columns,
                     fact_claims[0],
                 )
@@ -1250,6 +1449,22 @@ class RecoveryCoordinator:
                     "repair_instruction": "Apply the verified literal-only filter correction.",
                     "repair_applicability": "SUPPORTED", "requires_human_review": False,
                     "verified_replacement_sql": replacements.pop(),
+                }
+            elif filter_repair is not None:
+                update = {
+                    "agent_action": "REPAIR", "diagnosis_code": "VERIFIED_MANDATORY_FILTER_REPAIR",
+                    "diagnosis_summary": "The required KPI filter was missing.",
+                    "repair_instruction": "Apply the verified mandatory filter: " + filter_repair,
+                    "repair_applicability": "SUPPORTED",
+                    "verified_replacement_sql": filter_repair, "claims": fact_claims,
+                }
+            elif join_repair is not None:
+                update = {
+                    "agent_action": "REPAIR", "diagnosis_code": "VERIFIED_JOIN_REPAIR",
+                    "diagnosis_summary": "The join predicate differs from the required keys.",
+                    "repair_instruction": "Apply the verified join predicate: " + join_repair,
+                    "repair_applicability": "SUPPORTED",
+                    "verified_replacement_sql": join_repair, "claims": fact_claims,
                 }
             elif metric_repair is not None:
                 update = {

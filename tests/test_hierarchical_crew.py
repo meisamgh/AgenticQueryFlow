@@ -15,6 +15,105 @@ from semantic_text2sql.runtime import RequestBudget
 
 
 @pytest.mark.parametrize("invented", [False, True])
+def test_real_crew_repairs_required_join(registry: Any, invented: bool) -> None:
+    if os.getenv("TEXT2SQL_TEST_REAL_CREW") != "true":
+        pytest.skip("Requires the real CrewAI runtime")
+    import re
+
+    from semantic_text2sql.crew_evidence import active_evidence_reviewer
+    from semantic_text2sql.models import GenerateRequest, SemanticContract
+
+    wrong = ("SELECT SUM(o.amount) AS total FROM orders AS o JOIN customers AS c "
+             "ON o.order_id = c.customer_id WHERE c.country = 'Germany'")
+    corrected = wrong.replace("o.order_id =", "o.customer_id =")
+    contract = SemanticContract.model_validate({"kpi_grounding": {
+        "resolution": {"status": "RESOLVED", "selected_ids": ["total"]},
+        "catalog_version": 1, "join_status": "CONNECTED",
+        "required_relationships": [{
+            "child_table": "orders", "child_columns": ["customer_id"],
+            "parent_table": "customers", "parent_columns": ["customer_id"],
+            "cardinality": "many_to_one", "provenance": "approved_catalog",
+        }],
+    }})
+
+    class Catalog:
+        def lookup(self, query: str, *, allowed_tables: set[str]) -> dict[str, Any]:
+            assert allowed_tables == {"customers", "orders"}
+            return {"relationship_definitions": [{
+                "source": "table:orders", "target": "table:customers", "authoritative": True,
+                "facts": {"child_columns": ["customer_id"], "parent_columns": ["customer_id"]},
+            }]}
+
+    class Scripted:
+        calls = 0
+        generated = 0
+
+        async def generate(self, **kwargs: Any) -> tuple[str, int, TokenUsage]:
+            self.generated += 1
+            if self.generated == 2:
+                assert "verified join predicate" in kwargs["feedback"]
+            return (wrong if self.generated == 1 else corrected), 0, TokenUsage()
+
+        async def complete_detailed(self, model: str, prompt: str) -> tuple[str, TokenUsage]:
+            self.calls += 1
+            if self.calls == 1:
+                assert "required_relationships" in prompt
+                return (
+                    "Thought: Check the required key mapping.\nAction: Ask question to coworker\n"
+                    'Action Input: {"coworker":"Schema Expert","question":"Verify keys",'
+                    '"context":"orders and customers"}'
+                ), TokenUsage()
+            if self.calls == 2:
+                return (
+                    "Thought: Look up approved keys.\nAction: Find authorized relationships\n"
+                    "Action Input: {}"
+                ), TokenUsage()
+            ids = re.findall(r"evidence_id[^a-f0-9]+([a-f0-9]{32})", prompt)
+            assert ids
+            if self.calls == 3:
+                return f"Final Answer: Relationship evidence_id: {ids[-1]}", TokenUsage()
+            identity = "invented" if invented else ids[-1]
+            return "Final Answer: " + json.dumps({
+                "action": "REPAIR", "diagnosis_code": "WRONG_KEYS",
+                "diagnosis_summary": "Use the required keys.", "confidence": 1,
+                "evidence_ids": [identity], "repair_instruction": "Change the join predicate.",
+                "requires_human_review": False,
+                "claims": [{"claim_type": "JOIN_EFFECT", "value": "customers.customer_id",
+                            "table": "orders", "column": "customer_id",
+                            "statement": "Approved relationship.", "evidence_ids": [identity]}],
+            }), TokenUsage()
+
+    scripted = Scripted()
+    budget = RequestBudget(60)
+
+    async def review(packet: str) -> Any:
+        notes, _, ledger = await consult(
+            packet, scripted, "test", "test", budget, hierarchical=True,
+            evidence=packet, require_durable=False,
+        )
+        return notes, ledger
+
+    request = GenerateRequest(
+        db_id="shop", question="Sum order amounts for German customers", execute=True,
+        max_attempts=2, semantic_contract=contract, approved_tables=["customers", "orders"],
+    )
+    request._ontology_adapter = Catalog()
+    token = active_evidence_reviewer.set(review)
+    try:
+        result = asyncio.run(TextToSQLAgent(registry, scripted).generate(request, budget=budget))
+    finally:
+        active_evidence_reviewer.reset(token)
+    assert result.recovery and scripted.calls == 4
+    assert not result.attempts[0].validation.valid
+    if invented:
+        assert not result.accepted and scripted.generated == 1
+        assert result.recovery.agent_action == "ESCALATE"
+    else:
+        assert result.accepted and result.rows == [[150.0]]
+        assert result.recovery.diagnosis_code == "VERIFIED_JOIN_REPAIR"
+
+
+@pytest.mark.parametrize("invented", [False, True])
 def test_real_crew_investigates_join_grain(registry: Any, invented: bool) -> None:
     if os.getenv("TEXT2SQL_TEST_REAL_CREW") != "true":
         pytest.skip("Requires the real CrewAI runtime")
@@ -152,6 +251,7 @@ def test_real_crew_manager_asks_one_selected_specialist(monkeypatch: Any) -> Non
     "metric", "mapping", "invalid_repair", "absent", "simple",
     "aggregate", "aggregate_fabricated", "aggregate_altered", "aggregate_wrong_formula",
     "aggregate_unauthorized",
+    "aggregate_missing_filter",
 ])
 def test_http_crew_repairs_candidate(
     tmp_path: Any, monkeypatch: Any, durable: bool, scenario: str, registry: Any,
@@ -240,13 +340,18 @@ def test_http_crew_repairs_candidate(
             elif scenario.startswith("aggregate"):
                 if not generated:
                     sql = "SELECT AVG(o.amount) AS n FROM orders AS o WHERE o.status = 'complete'"
+                    if scenario == "aggregate_missing_filter":
+                        sql = "SELECT SUM(o.amount) AS n FROM orders AS o"
                     if scenario == "aggregate_unauthorized":
                         sql += " AND o.not_authorized > 0"
                 elif len(generated) > 1:
                     assert scenario == "aggregate_altered"
                     sql = "SELECT SUM(o.amount) AS n FROM orders AS o"
                 else:
-                    assert "Apply the verified aggregate" in kwargs["feedback"]
+                    expected = ("Apply the verified mandatory filter"
+                                if scenario == "aggregate_missing_filter"
+                                else "Apply the verified aggregate")
+                    assert expected in kwargs["feedback"]
                     sql = "SELECT SUM(o.amount) AS n FROM orders AS o"
                     if scenario != "aggregate_altered":
                         sql += " WHERE o.status = 'complete'"
@@ -385,14 +490,15 @@ def test_http_crew_repairs_candidate(
         response_generation = body["generation"]
         assert assistant.crew_calls == 4
         assert generated[0] not in executed
-        if scenario == "aggregate":
+        if scenario in {"aggregate", "aggregate_missing_filter"}:
             assert len(generated) == 2, json.dumps(response_generation["recovery"])
             assert response_generation["rows"] == original_execute(
                 registry, "shop", generated[1], max_rows=10,
             )[1]
-            assert response_generation["recovery"]["diagnosis_code"] == (
-                "VERIFIED_AGGREGATE_REPAIR"
-            )
+            expected_code = ("VERIFIED_MANDATORY_FILTER_REPAIR"
+                             if scenario == "aggregate_missing_filter"
+                             else "VERIFIED_AGGREGATE_REPAIR")
+            assert response_generation["recovery"]["diagnosis_code"] == expected_code
             assert len(generated) == 2 and generated[1] in executed
         else:
             assert not response_generation["accepted"]

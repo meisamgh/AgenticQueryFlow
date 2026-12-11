@@ -213,6 +213,11 @@ async def consult(
                 """Count rows and non-NULL inputs under the failed aggregate's actual filters."""
                 return investigate("aggregate_inputs", table=table, column=column)
 
+            @tool("Inspect filtered ratio denominator")
+            def inspect_ratio_denominator(table: str, column: str) -> str:
+                """Measure the actual filtered denominator in a NULLIF-guarded scalar ratio."""
+                return investigate("division_inputs", table=table, column=column)
+
             @tool("Inspect actual join grain")
             def inspect_join_grain(table: str, column: str) -> str:
                 """Measure one join's effect on the left table's authorized primary key."""
@@ -318,6 +323,7 @@ async def consult(
                           check_data_availability, check_temporal_coverage,
                           inspect_filter_selectivity,
                           inspect_aggregate_inputs,
+                          inspect_ratio_denominator,
                           inspect_join_grain,
                       ] if specialist_tool else [])] if evidence else []),
                       max_iter=2, max_retry_limit=0, allow_delegation=False),
@@ -352,7 +358,17 @@ async def consult(
                        "contract. Preserve aliases, filters and all unrelated clauses. "
                        "For JOIN_EFFECT use actual join-grain evidence with ROW_MULTIPLICATION "
                        "or LEFT_ROWS_DROPPED as the claim value. Do not equate that observation "
-                       "with erroneous aggregation. Do not propose any other structural edit."
+                       "with erroneous aggregation. "
+                       "For NULLs in a verified unmatched right key, use NULL_CAUSE with "
+                       "UNMATCHED_RIGHT_KEY, specifying the right table and key. "
+                       "For a wrong single-key JOIN predicate, cite the approved relationship "
+                       "with JOIN_EFFECT, the child table and "
+                       "column, and parent table.column as value. Only request this repair if "
+                       "the contract requires that relationship. For a guarded ratio NULL, "
+                       "cite the denominator probe with NULL_CAUSE and ZERO_DENOMINATOR. "
+                       "For a missing mandatory equality filter, cite the approved KPI with "
+                       "METRIC_DEFINITION. The verifier adds only the accepted mandatory filter. "
+                       "Do not propose other edits."
                        if recovery_decisions is not None else
                        "Return concise checks citing schema, contract, relationships or findings.")
                     if evidence else

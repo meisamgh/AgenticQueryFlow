@@ -16,9 +16,85 @@ from semantic_text2sql.recovery import (
     RecoveryCoordinator,
     RecoveryTools,
     _approved_aggregate_repair,
+    _approved_join_repair,
     _verified_specialist_fact,
 )
 from semantic_text2sql.runtime import RequestBudget
+
+
+def test_left_join_null_extension_is_measured(registry: Any) -> None:
+    import sqlite3
+
+    with sqlite3.connect(registry.resolve("shop")) as connection:
+        connection.execute("CREATE TABLE tags (id INTEGER NOT NULL PRIMARY KEY)")
+        connection.execute("INSERT INTO tags VALUES (1)")
+    tools = RecoveryTools(registry, "shop", registry.inspect("shop"), None)
+    inspect = tools.scoped_specialist(
+        question="Check tags on customers",
+        candidate="SELECT t.id FROM customers c LEFT JOIN tags t ON c.customer_id = t.id",
+        columns={"customers": {"customer_id"}, "tags": {"id"}},
+        glossary=None, findings=[],
+    )
+    evidence = asyncio.run(inspect("join_grain", {"table": "customers", "column": "customer_id"}))
+    assert evidence.finding["unmatched_rows"] == 1
+    claim = RecoveryClaim(
+        claim_type="NULL_CAUSE", table="tags", column="id", value="UNMATCHED_RIGHT_KEY",
+        statement="Untrusted explanation.", evidence_ids=[evidence.evidence_id],
+    )
+    fact = _verified_specialist_fact(claim, evidence)
+    assert fact and "introduced NULLs in tags.id for 1 unmatched" in fact
+    assert _verified_specialist_fact(claim.model_copy(update={"column": "other"}), evidence) is None
+
+
+def test_guarded_ratio_probe_measures_filtered_denominator(registry: Any) -> None:
+    import sqlite3
+
+    with sqlite3.connect(registry.resolve("shop")) as connection:
+        connection.execute("UPDATE orders SET amount = 0 WHERE status = 'pending'")
+    tools = RecoveryTools(registry, "shop", registry.inspect("shop"), None)
+    inspect = tools.scoped_specialist(
+        question="Ratio for pending orders",
+        candidate=("SELECT SUM(order_id) / NULLIF(SUM(amount), 0) FROM orders "
+                   "WHERE status = 'pending'"),
+        columns={"orders": {"amount", "order_id", "status"}}, glossary=None, findings=[],
+    )
+    evidence = asyncio.run(inspect("division_inputs", {"table": "orders", "column": "amount"}))
+    assert evidence.finding == {"input_rows": 1, "denominator": 0.0}
+    claim = RecoveryClaim(
+        claim_type="NULL_CAUSE", table="orders", column="amount", value="ZERO_DENOMINATOR",
+        statement="Untrusted explanation.", evidence_ids=[evidence.evidence_id],
+    )
+    assert _verified_specialist_fact(claim, evidence) == (
+        "The filtered denominator was zero, so NULLIF made the ratio NULL."
+    )
+
+
+def test_join_repair_requires_catalog_contract_and_preserves_filters(registry: Any) -> None:
+    schema = registry.inspect("shop")
+    contract = SemanticContract.model_validate({"kpi_grounding": {
+        "resolution": {"status": "RESOLVED", "selected_ids": ["total"]},
+        "catalog_version": 1, "join_status": "CONNECTED",
+        "required_relationships": [{
+            "child_table": "orders", "child_columns": ["customer_id"],
+            "parent_table": "customers", "parent_columns": ["customer_id"],
+            "cardinality": "many_to_one", "provenance": "approved_catalog",
+        }],
+    }})
+    claim = RecoveryClaim(
+        claim_type="JOIN_EFFECT", table="orders", column="customer_id",
+        value="customers.customer_id", statement="Relationship evidence.", evidence_ids=["edge"],
+    )
+    scope = {"orders": {"order_id", "amount", "customer_id"}, "customers": {"customer_id",
+                                                                          "country"}}
+    sql = ("SELECT SUM(o.amount) AS total FROM orders AS o JOIN customers AS c "
+           "ON o.order_id = c.customer_id WHERE c.country = 'Germany'")
+    repaired = _approved_join_repair(sql, schema, contract, scope, claim)
+    assert repaired == sql.replace("o.order_id =", "o.customer_id =")
+    assert registry.execute("shop", repaired, max_rows=1)[1] == [[150.0]]
+    denied = {**scope, "orders": {"order_id", "amount"}}
+    assert _approved_join_repair(sql, schema, contract, denied, claim) is None
+    assert _approved_join_repair(sql, schema, SemanticContract(), scope, claim) is None
+    assert _approved_join_repair(repaired, schema, contract, scope, claim) is None
 
 
 def test_actual_join_counts_and_authorization(registry: Any) -> None:
