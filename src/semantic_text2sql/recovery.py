@@ -4,29 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import calendar
-import inspect
-import json
 import os
 import re
 from collections.abc import Callable
 from time import monotonic, perf_counter
-from typing import Any, Literal, TypedDict
+from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from sqlglot import exp, parse_one
 from sqlglot.errors import SqlglotError
 
 from semantic_text2sql.crew_evidence import (
+    CrewRecoveryDecision,
+    RecoveryEvidencePacket,
     SpecialistEvidence,
     SpecialistTool,
     active_evidence_reviewer,
+    active_recovery_decision,
     active_specialist_tool,
     build_review_packet,
 )
 from semantic_text2sql.database import DatabaseRegistry
 from semantic_text2sql.dialects import DatabaseDialect
 from semantic_text2sql.glossary import BusinessGlossary
-from semantic_text2sql.llm import ModelError
 from semantic_text2sql.models import (
     ApprovedMetricDefinition,
     CallLedgerEntry,
@@ -48,7 +48,6 @@ from semantic_text2sql.semantic_catalog import schema_fingerprint
 from semantic_text2sql.validator import validate_sql, validate_sql_semantics
 
 MAX_RECOVERY_TOOL_CALLS = 3
-MAX_RECOVERY_MODEL_CALLS = 4
 
 
 async def review_unresolved_recovery(
@@ -789,9 +788,10 @@ class RecoveryCoordinator:
         specialist_columns: dict[str, set[str]] | None = None,
         glossary: BusinessGlossary | None = None,
     ) -> RecoveryTrace:
-        """Run one bounded agent with two tools; fall back to deterministic recovery."""
+        """Diagnose deterministically, then consult only the bounded CrewAI hierarchy."""
 
-        async def fallback() -> RecoveryTrace:
+        async def diagnose_and_collaborate() -> RecoveryTrace:
+            started = perf_counter()
             if progress:
                 progress("recovery_checks")
             trace = await run_diagnostic(
@@ -831,23 +831,55 @@ class RecoveryCoordinator:
                 question=question, candidate=failed_sql, columns=scoped_columns,
                 glossary=glossary, findings=observations,
             ) if scoped_columns else None
-            notes, ledger = await review_unresolved_recovery(
-                question=question, candidate=failed_sql, dialect=self.tools.schema.dialect,
-                columns=scoped_columns,
-                context={}, contract={}, stage="recovery",
-                diagnostics=[{"tool": tool.tool, "evidence_id": tool.evidence_id}
-                             for tool in trace.tool_calls[:8]],
-                timeout=self.tools.remaining_seconds(),
-                specialist_tool=specialist_tool,
-                findings=[SemanticFinding(status="UNRESOLVED", code="RECOVERY_UNRESOLVED",
-                                          evidence="Existing diagnostics were inconclusive.")],
+            evidence_by_column = self.tools.inspect_schema_rich(
+                list(scoped_columns),
+                {table: sorted(columns) for table, columns in scoped_columns.items()},
             )
+            # Only include relationship endpoints that are authorized in this turn.
+            relationships = [
+                edge for edge in evidence_by_column["relationships"]
+                if edge["from_column"] in scoped_columns.get(edge["from_table"], set())
+                and edge["to_column"] in scoped_columns.get(edge["to_table"], set())
+            ]
+            packet = RecoveryEvidencePacket(
+                database_id=self.tools.db_id,
+                schema_fingerprint=schema_fingerprint(self.tools.schema),
+                catalog_version=glossary.version if glossary else None,
+                failure_code=failure_code, category=trace.failure_category,
+                failure_message=failure_message[:500], diagnosis_code=trace.diagnosis_code,
+                diagnosis_summary=trace.diagnosis_summary, completed_tools=trace.tool_calls,
+                observations=trace.filter_checks,
+                authorized_columns={key: sorted(value) for key, value in scoped_columns.items()},
+                remaining_seconds=self.tools.remaining_seconds(),
+                remaining_probes=self.tools.max_database_probes - self.tools.database_probe_count,
+            )
+            decisions: list[CrewRecoveryDecision] = []
+            decision_token = active_recovery_decision.set(decisions)
+            try:
+                notes, ledger = await review_unresolved_recovery(
+                    question=question, candidate=failed_sql, dialect=self.tools.schema.dialect,
+                    columns=scoped_columns, context={"relationships": relationships},
+                    contract={}, stage="recovery",
+                    diagnostics=[packet.model_dump()], timeout=self.tools.remaining_seconds(),
+                    specialist_tool=specialist_tool,
+                    findings=[SemanticFinding(status="UNRESOLVED", code="RECOVERY_UNRESOLVED",
+                                              evidence="Existing diagnostics were inconclusive.")],
+                )
+            finally:
+                active_recovery_decision.reset(decision_token)
+            decision = decisions[0] if decisions else None
             replacements = {item.finding["replacement_sql"] for item in observations
                             if item.tool == "resolve_filter_value"
                             and item.finding.get("canonical_value_exists") is True
                             and "replacement_sql" in item.finding}
             update: dict[str, Any] = {}
-            if len(replacements) == 1 and self.tools.remaining_seconds() > 0:
+            verified_ids = {item.evidence_id for item in observations
+                            if item.tool == "resolve_filter_value"
+                            and "replacement_sql" in item.finding}
+            if (decision is not None and decision.action == "REPAIR"
+                    and not decision.requires_human_review and not decision.claims
+                    and bool(decision.evidence_ids) and set(decision.evidence_ids) <= verified_ids
+                    and len(replacements) == 1 and self.tools.remaining_seconds() > 0):
                 update = {
                     "agent_action": "REPAIR", "diagnosis_code": "VERIFIED_FILTER_MAPPING",
                     "diagnosis_summary": "A verified representation of the requested value exists.",
@@ -855,10 +887,20 @@ class RecoveryCoordinator:
                     "repair_applicability": "SUPPORTED", "requires_human_review": False,
                     "verified_replacement_sql": replacements.pop(),
                 }
+            elif decision is not None and not trace.diagnosis_code:
+                update = {"agent_action": "ESCALATE", "requires_human_review": True}
+            model_entries = [item for item in ledger if item.kind == "MODEL"]
             return trace.model_copy(update={
                 **update,
                 "usage": trace.usage.model_copy(update={
                     "database_probe_count": self.tools.database_probe_count,
+                    "llm_calls": len(model_entries),
+                    "latency_ms": round((perf_counter() - started) * 1000),
+                    "token_usage": TokenUsage(
+                        input_tokens=sum(item.input_tokens or 0 for item in model_entries),
+                        output_tokens=sum(item.output_tokens or 0 for item in model_entries),
+                    ),
+                    "estimated_llm_cost_usd": None if model_entries else 0.0,
                 }),
                 "tool_calls": [*trace.tool_calls, *[
                     RecoveryToolCall(tool=item.tool, purpose="Investigate a verified scope",
@@ -876,321 +918,7 @@ class RecoveryCoordinator:
             })
 
         self.tools.begin_recovery()
-        category = _failure_category(mode, failure_code, failure_message)
-        if completer is None or model is None or category in {"provider", "safety"}:
-            return await fallback()
-        observations: list[dict[str, Any]] = []
-        calls: list[RecoveryToolCall] = []
-        total_usage = TokenUsage(input_tokens=0, output_tokens=0)
-        model_ledger: list[CallLedgerEntry] = []
-        attempted_model_calls = 0
-        started = perf_counter()
-
-        async def fallback_with_agent_usage() -> RecoveryTrace:
-            trace = await fallback()
-            agent_evidence = [
-                f"{item['evidence_id']} {item['tool']}: {item['result']}"
-                for item in observations
-            ]
-            return trace.model_copy(
-                update={
-                    "usage": trace.usage.model_copy(
-                        update={
-                            "llm_calls": attempted_model_calls,
-                            "token_usage": total_usage,
-                            "estimated_llm_cost_usd": (None if attempted_model_calls else 0.0),
-                            "database_probe_count": self.tools.database_probe_count,
-                            "latency_ms": round((perf_counter() - started) * 1_000),
-                        }
-                    ),
-                    "tool_calls": [*calls, *trace.tool_calls],
-                    "call_ledger": [*model_ledger, *trace.call_ledger][:16],
-                    "evidence": [*agent_evidence, *trace.evidence],
-                }
-            )
-
-        try:
-            detailed = getattr(completer, "complete_detailed", None)
-            if not callable(detailed):
-                return await fallback()
-            for model_call in range(MAX_RECOVERY_MODEL_CALLS):
-                if progress:
-                    progress("recovery_reasoning")
-                prompt = _agent_recovery_prompt(
-                    question,
-                    failed_sql,
-                    failure_code,
-                    failure_message,
-                    allowed_tables,
-                    observations,
-                )
-                # Select the compatibility signature before calling. An internal
-                # provider TypeError is a failed call, never permission to retry
-                # with different arguments (or consume an unreported second call).
-                arguments_for_call: tuple[object, ...] = (provider, model, prompt)
-                call_signature = inspect.signature(detailed)
-                try:
-                    call_signature.bind(*arguments_for_call)
-                except TypeError:
-                    arguments_for_call = (model, prompt)
-                    call_signature.bind(*arguments_for_call)
-                if budget is not None:
-                    await budget.reserve("model")
-                attempted_model_calls += 1
-                call_started = perf_counter()
-                call_status: Literal["FAILED", "SUCCEEDED", "CANCELLED"] = "FAILED"
-                call_usage = TokenUsage()
-                try:
-                    raw, usage = await asyncio.wait_for(
-                        detailed(*arguments_for_call),
-                        timeout=max(0.001, min(
-                            self.tools.remaining_seconds(),
-                            budget.remaining() if budget else self.tools.remaining_seconds(),
-                        )),
-                    )
-                    call_usage = usage if isinstance(usage, TokenUsage) else TokenUsage()
-                    if budget is not None:
-                        await budget.record_tokens(
-                            call_usage.input_tokens, call_usage.output_tokens,
-                        )
-                    call_status = "SUCCEEDED"
-                except ModelError as exc:
-                    call_usage = exc.usage
-                    raise
-                except asyncio.CancelledError:
-                    call_status = "CANCELLED"
-                    raise
-                finally:
-                    model_ledger.append(CallLedgerEntry(
-                        component=f"recovery_reasoning_{attempted_model_calls}",
-                        kind="MODEL", status=call_status, task="recovery",
-                        provider=provider, requested_model=model,
-                        input_tokens=call_usage.input_tokens,
-                        output_tokens=call_usage.output_tokens,
-                        retry_count=call_usage.provider_retries,
-                        latency_ms=round((perf_counter() - call_started) * 1_000),
-                    ))
-                if isinstance(usage, TokenUsage):
-                    total_usage = TokenUsage(
-                        input_tokens=(total_usage.input_tokens or 0) + (usage.input_tokens or 0),
-                        output_tokens=(total_usage.output_tokens or 0) + (usage.output_tokens or 0),
-                        cache_read_tokens=(total_usage.cache_read_tokens or 0)
-                        + (usage.cache_read_tokens or 0),
-                        cache_creation_tokens=(total_usage.cache_creation_tokens or 0)
-                        + (usage.cache_creation_tokens or 0),
-                        provider_retries=total_usage.provider_retries + usage.provider_retries,
-                    )
-                payload = json.loads(_strip_json_fence(raw))
-                action = str(payload.get("action") or "").upper()
-                if action in {"REPAIR", "INFORM", "ESCALATE"}:
-                    if progress:
-                        progress("recovery_decision")
-                    diagnosis = str(payload.get("diagnosis") or "").strip()
-                    if not diagnosis:
-                        return await fallback_with_agent_usage()
-                    claims = _validated_claims(
-                        payload.get("claims"),
-                        observations,
-                        expected_db_id=self.tools.db_id,
-                        expected_schema_fingerprint=schema_fingerprint(self.tools.schema),
-                        require_tool_evidence=(
-                            category in {"data_grounding", "correctness"}
-                            and action in {"REPAIR", "INFORM"}
-                        ),
-                    )
-                    if action in {"REPAIR", "INFORM"} and not claims:
-                        return await fallback_with_agent_usage()
-                    applicability = "NOT_REQUESTED"
-                    ontology_metrics = []
-                    for claim in claims:
-                        if claim.claim_type != "METRIC_DEFINITION":
-                            continue
-                        for observation in observations:
-                            if observation["evidence_id"] not in claim.evidence_ids:
-                                continue
-                            for metric in observation.get("result", {}).get("metrics", []):
-                                if (metric.get("id") == claim.metric_id
-                                        and metric.get("formula") == claim.value
-                                        and metric.get("source_relation") == claim.table):
-                                    ontology_metrics.append(ApprovedMetricDefinition(
-                                        id=metric["id"], formula=metric["formula"],
-                                        source_relation=metric["source_relation"],
-                                        required_fields=metric.get("required_fields", []),
-                                        mandatory_filters=metric.get("mandatory_filters", []),
-                                        catalog_identity=metric.get("catalog_identity"),
-                                        catalog_version=metric.get("catalog_version"),
-                                    ))
-                    if action == "REPAIR" and any(
-                        claim.claim_type == "METRIC_DEFINITION" for claim in claims
-                    ):
-                        applicability = ("SUPPORTED" if ontology_repair_supported(
-                            failed_sql, claims, self.tools.schema) else "UNSUPPORTED")
-                        if applicability == "UNSUPPORTED":
-                            action = "ESCALATE"
-                            diagnosis = ("The approved definition is available, "
-                                         "but a safe correction "
-                                         "cannot be verified from the current evidence.")
-                            payload["repair_instruction"] = None
-                    base = RecoveryTrace(
-                        mode=mode,  # type: ignore[arg-type]
-                        failure_code=failure_code,
-                        failure_category=category,
-                    )
-                    return base.model_copy(
-                        update={
-                            "agent_diagnosis": diagnosis[:1_000],
-                            "agent_confidence": max(
-                                0.0, min(float(payload.get("confidence", 0.0)), 1.0)
-                            ),
-                            "agent_action": action,
-                            "repair_applicability": applicability,
-                            "ontology_metrics": ontology_metrics[:4],
-                            "repair_instruction": (
-                                str(payload.get("repair_instruction") or "")[:1_000] or None
-                            ),
-                            "diagnosis_summary": diagnosis[:1_000],
-                            "evidence": [
-                                f"failure-1 {failure_code}: {failure_message}",
-                                *[
-                                    f"{item['evidence_id']} {item['tool']}: {item['result']}"
-                                    for item in observations
-                                ],
-                            ],
-                            "claims": claims,
-                            "call_ledger": model_ledger,
-                            "tool_calls": calls,
-                            "requires_human_review": action == "ESCALATE",
-                            "usage": RecoveryUsage(
-                                llm_calls=model_call + 1,
-                                token_usage=total_usage,
-                                database_probe_count=self.tools.database_probe_count,
-                                latency_ms=round((perf_counter() - started) * 1_000),
-                                max_tool_calls=MAX_RECOVERY_TOOL_CALLS,
-                                max_database_probes=self.tools.max_database_probes,
-                                max_recovery_ms=round(self.tools.max_recovery_seconds * 1_000),
-                                budget_exhausted=self.tools.budget_exhausted,
-                                estimated_llm_cost_usd=None,
-                            ),
-                        }
-                    )
-                if action != "CALL_TOOL" or len(calls) >= MAX_RECOVERY_TOOL_CALLS:
-                    return await fallback_with_agent_usage()
-                tool = str(payload.get("tool") or "")
-                arguments = payload.get("arguments") or {}
-                if tool == "inspect_schema":
-                    if progress:
-                        progress("recovery_schema")
-                    requested_tables = [
-                        item
-                        for item in arguments.get("tables", allowed_tables)
-                        if item in allowed_tables
-                    ]
-                    result = self.tools.inspect_schema_rich(
-                        requested_tables, arguments.get("columns")
-                    )
-                elif tool == "inspect_values":
-                    if progress:
-                        progress("recovery_values")
-                    result = await run_diagnostic(
-                        self.tools.inspect_values,
-                        str(arguments.get("table") or ""),
-                        str(arguments.get("column") or ""),
-                        str(arguments.get("value") or arguments.get("search") or ""),
-                        allowed_tables=allowed_tables,
-                        mode=str(arguments.get("mode") or "EXACT"),
-                    )
-                elif tool == "query_database":
-                    if progress:
-                        progress("recovery_probe")
-                    result = await run_diagnostic(
-                        self.tools.query_database,
-                        str(arguments.get("sql") or ""),
-                        allowed_tables=allowed_tables,
-                    )
-                elif tool == "query_ontology" and ontology_recovery_allowed(failure_code):
-                    result = await asyncio.wait_for(run_diagnostic(
-                        self.tools.query_ontology, str(arguments.get("query") or question),
-                        allowed_tables=allowed_tables),
-                        timeout=max(.01, self.tools.remaining_seconds()))
-                else:
-                    return await fallback_with_agent_usage()
-                purpose = str(payload.get("purpose") or "Gather verified recovery evidence.")
-                evidence_id = f"observation-{len(observations) + 1}"
-                observations.append(
-                    {"evidence_id": evidence_id, "tool": tool, "result": result}
-                )
-                calls.append(
-                    RecoveryToolCall(
-                        tool=tool,
-                        purpose=purpose[:500],
-                        result_summary=f"Returned bounded {tool} evidence.",
-                        evidence_id=evidence_id,
-                    )
-                )
-                absent_key = _verified_absent_requested_key(
-                    question, failed_sql, self.tools.schema, tool, result
-                ) if mode == "ZERO_RESULT" else None
-                if absent_key is not None:
-                    table, column, value = absent_key
-                    diagnosis = (
-                        f"Customer ID {value} is not in the {table} table."
-                        if column.casefold() == "customerid"
-                        else f"{column} {value} is not in the {table} table."
-                    )
-                    if progress:
-                        progress("recovery_decision")
-                    return RecoveryTrace(
-                        mode="ZERO_RESULT",
-                        failure_code=failure_code,
-                        failure_category=category,
-                        diagnosis_code="REQUESTED_KEY_ABSENT",
-                        diagnosis_summary=diagnosis,
-                        agent_diagnosis=diagnosis,
-                        agent_confidence=1.0,
-                        agent_action="INFORM",
-                        claims=[RecoveryClaim(
-                            claim_type="VALUE_ABSENT", statement=diagnosis,
-                            evidence_ids=[evidence_id], table=table,
-                            column=column, value=value,
-                        )],
-                        call_ledger=model_ledger,
-                        tool_calls=calls,
-                        evidence=[
-                            f"failure-1 {failure_code}: {failure_message}",
-                            f"{evidence_id} {tool}: {result}",
-                        ],
-                        usage=RecoveryUsage(
-                            llm_calls=attempted_model_calls,
-                            token_usage=total_usage,
-                            database_probe_count=self.tools.database_probe_count,
-                            latency_ms=round((perf_counter() - started) * 1_000),
-                            max_tool_calls=MAX_RECOVERY_TOOL_CALLS,
-                            max_database_probes=self.tools.max_database_probes,
-                            max_recovery_ms=round(self.tools.max_recovery_seconds * 1_000),
-                            budget_exhausted=self.tools.budget_exhausted,
-                            estimated_llm_cost_usd=None,
-                        ),
-                    )
-        except json.JSONDecodeError:
-            if model_ledger:
-                model_ledger[-1] = model_ledger[-1].model_copy(update={
-                    "status": "FAILED", "validation_issues": ["RECOVERY_RESPONSE_INVALID_JSON"],
-                })
-            return await fallback_with_agent_usage()
-        except ModelError as exc:
-            total_usage = TokenUsage(
-                input_tokens=(total_usage.input_tokens or 0) + (exc.usage.input_tokens or 0),
-                output_tokens=(total_usage.output_tokens or 0) + (exc.usage.output_tokens or 0),
-                cache_read_tokens=(total_usage.cache_read_tokens or 0)
-                + (exc.usage.cache_read_tokens or 0),
-                cache_creation_tokens=(total_usage.cache_creation_tokens or 0)
-                + (exc.usage.cache_creation_tokens or 0),
-                provider_retries=total_usage.provider_retries + exc.usage.provider_retries,
-            )
-            return await fallback_with_agent_usage()
-        except Exception:
-            return await fallback_with_agent_usage()
-        return await fallback_with_agent_usage()
+        return await diagnose_and_collaborate()
 
     def _classify(self, state: RecoveryState) -> dict[str, Any]:
         return {
@@ -1336,71 +1064,6 @@ def ontology_recovery_allowed(failure_code: str) -> bool:
                     ("SEMANTIC", "METRIC", "JOIN", "CORRECTNESS", "GRAIN"))
             and not any(term in failure_code.upper() for term in
                         ("SYNTAX", "PARSE", "SAFETY", "PROVIDER", "TIMEOUT")))
-
-
-def _agent_recovery_prompt(
-    question: str,
-    failed_sql: str,
-    failure_code: str,
-    failure_message: str,
-    allowed_tables: list[str],
-    observations: list[dict[str, Any]],
-) -> str:
-    ontology_instruction = (
-        'Optional tool: {"action":"CALL_TOOL","tool":"query_ontology",'
-        '"arguments":{"query":"metric or relationship"},"purpose":"semantic lookup"}. '
-        'Only current approved metrics can support METRIC_DEFINITION claims; include exact '
-        'metric_id, table=source_relation, value=formula and observation evidence IDs. '
-        'Concept suggestions cannot authorize automatic repair.'
-        if ontology_recovery_allowed(failure_code) else "")
-    return f"""You are one bounded Text-to-SQL recovery agent.
-{ontology_instruction}
-Return one JSON object only, using one of these shapes:
-{{"action":"CALL_TOOL","tool":"inspect_schema","arguments":{{"tables":["name"],
-"columns":{{"name":["column"]}}}},"purpose":"short reason"}}
-{{"action":"CALL_TOOL","tool":"inspect_values","arguments":{{"table":"name",
-"column":"name","value":"literal","mode":"EXACT"}},"purpose":"short reason"}}
-{{"action":"CALL_TOOL","tool":"query_database","arguments":{{"sql":"SELECT ..."}},
-"purpose":"short reason"}}
-{{"action":"INFORM","diagnosis":"plain-language fact","confidence":0.0,
-"claims":[{{"claim_type":"VALUE_ABSENT","statement":"verified fact",
-"table":"name","column":"name","value":"literal",
-"evidence_ids":["observation-1"]}}]}}
-{{"action":"REPAIR","diagnosis":"plain-language cause","confidence":0.0,
-"repair_instruction":"focused instruction for the SQL generator",
-"claims":[{{"claim_type":"FILTER_MISMATCH","statement":"verified cause",
-"evidence_ids":["observation-1"]}}]}}
-{{"action":"ESCALATE","diagnosis":"plain-language uncertainty","confidence":0.0}}
-
-Rules:
-- Use inspect_schema for types, grain, keys, relationships, NULLs and temporal coverage.
-- Schema/profile examples are advisory and cannot prove that a filter value exists or is absent.
-- Use inspect_values mode EXACT to prove existence or absence. SEARCH only discovers candidates
-  and cannot support VALUE_EXISTS, VALUE_ABSENT or FILTER_MISMATCH claims.
-- Use query_database only for narrow analytical probes that inspect_values cannot answer.
-- Prefer one tool at a time and stop as soon as evidence is sufficient.
-- The original failure has evidence ID failure-1. Every tool result has its own observation-N ID.
-- INFORM and REPAIR must include typed claims. Every claim must cite compatible evidence IDs.
-- VALUE_EXISTS and VALUE_ABSENT claims must include table, column and value fields identical to an
-  EXACT inspect_values observation whose exact_match result supports the claim.
-- For data-grounding or correctness decisions, every claim must cite at least one observation-N
-  produced by a tool. Profile examples and the failure message alone are not sufficient.
-- Before a final action, check every independent explicit filter that could explain an empty or
-  NULL result. Report all confirmed issues, not only the first one discovered.
-- For temporal filters, inspect the date format and coverage. For identifier and categorical
-  filters, verify whether the requested value exists. Distinguish an individually invalid filter
-  from a valid set of filters whose combination has no rows.
-- Never silently change an explicit value or date and never expose chain-of-thought.
-- Final diagnosis must be at most three short sentences for a non-technical stakeholder.
-- Separate verified facts from uncertainty. Do not call a value a typo unless you say you cannot
-  determine the intended replacement.
-
-Question: {question}
-Failure: {failure_code}: {failure_message}
-SQL: {failed_sql or "No SQL was produced."}
-Allowed tables: {json.dumps(allowed_tables)}
-Tool observations: {json.dumps(observations, default=str)[:12_000]}
-"""
 
 
 def _validated_claims(

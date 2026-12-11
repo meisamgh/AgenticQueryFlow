@@ -5,14 +5,19 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlglot import exp, parse_one
 from sqlglot.errors import SqlglotError
 
-from semantic_text2sql.models import CallLedgerEntry, SemanticFinding
+from semantic_text2sql.models import (
+    CallLedgerEntry,
+    RecoveryClaim,
+    RecoveryToolCall,
+    SemanticFinding,
+)
 
 type EvidenceReviewer = Callable[[str], Awaitable[tuple[list[str], list[CallLedgerEntry]]]]
 active_evidence_reviewer: ContextVar[EvidenceReviewer | None] = ContextVar(
@@ -29,6 +34,40 @@ class SpecialistEvidence(BaseModel):
     table: str | None = None
     column: str | None = None
     finding: dict[str, Any]
+
+
+class RecoveryEvidencePacket(BaseModel):
+    database_id: str
+    schema_fingerprint: str
+    catalog_version: str | None
+    failure_code: str
+    category: str
+    failure_message: str
+    diagnosis_code: str | None
+    diagnosis_summary: str | None
+    completed_tools: list[RecoveryToolCall]
+    observations: list[dict[str, Any]]
+    authorized_columns: dict[str, list[str]]
+    remaining_seconds: float
+    remaining_probes: int
+
+
+class CrewRecoveryDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["REPAIR", "INFORM", "ESCALATE"]
+    diagnosis_code: str = Field(min_length=1, max_length=80)
+    diagnosis_summary: str = Field(min_length=1, max_length=500)
+    confidence: float = Field(ge=0, le=1, allow_inf_nan=False)
+    claims: list[RecoveryClaim] = Field(max_length=6)
+    evidence_ids: list[str] = Field(max_length=12)
+    repair_instruction: str | None = Field(max_length=500)
+    requires_human_review: bool
+
+
+active_recovery_decision: ContextVar[list[CrewRecoveryDecision] | None] = ContextVar(
+    "active_recovery_decision", default=None,
+)
 
 
 type SpecialistTool = Callable[[str, dict[str, str]], Awaitable[SpecialistEvidence]]

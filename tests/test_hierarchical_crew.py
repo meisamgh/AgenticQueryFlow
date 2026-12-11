@@ -193,6 +193,22 @@ def test_http_crew_repairs_candidate(
                     ), TokenUsage()
                 if self.crew_calls == 3:
                     assert "canonical_value_exists" in prompt
+                if self.crew_calls >= 3:
+                    import re
+
+                    ids = re.findall(r"evidence_id[^a-f0-9]+([a-f0-9]{32})", prompt)
+                    if self.crew_calls == 3:
+                        assert ids
+                        return f"Final Answer: Mapping evidence_id: {ids[-1]}", TokenUsage()
+                    assert "completed_tools" in prompt
+                    assert ids
+                    return "Final Answer: " + json.dumps({
+                        "action": "REPAIR", "diagnosis_code": "VERIFIED_FILTER_MAPPING",
+                        "diagnosis_summary": "Use the verified representation.",
+                        "confidence": 1, "claims": [], "evidence_ids": [ids[-1]],
+                        "repair_instruction": "Change only the verified literal.",
+                        "requires_human_review": False,
+                    }), TokenUsage()
                 return 'Final Answer: {"checks":[]}', TokenUsage()
             if self.crew_calls == 1:
                 assert "SUM(amount)" in prompt

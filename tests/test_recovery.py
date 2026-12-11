@@ -37,8 +37,8 @@ def test_recovery_local_deadline_applies_with_shared_budget(registry) -> None:  
         completer=SlowReasoner(), model="test-model", budget=budget,
     ))
     assert monotonic() - started < 1
-    assert budget.model_calls == 1
-    assert trace.usage.llm_calls == 1
+    assert budget.model_calls == 0
+    assert trace.usage.llm_calls == 0
 
 
 class RecoveryReasoner:
@@ -127,14 +127,9 @@ def test_absent_requested_primary_key_stops_after_exact_probe(registry) -> None:
             model="test-model",
         )
     )
-    assert reasoner.calls == 1
-    assert trace.agent_action == "INFORM"
-    assert trace.diagnosis_code == "REQUESTED_KEY_ABSENT"
-    assert len(trace.tool_calls) == 1
-    assert trace.tool_calls[0].tool == "inspect_values"
+    assert reasoner.calls == trace.usage.llm_calls == 0
+    assert trace.filter_checks[0]['match_count'] == 0
     assert trace.usage.database_probe_count == 1
-    assert trace.usage.budget_exhausted is False
-    assert trace.claims[0].claim_type == "VALUE_ABSENT"
 
 
 def test_unrelated_absent_lookup_does_not_short_circuit(registry) -> None:  # type: ignore[no-untyped-def]
@@ -191,7 +186,7 @@ def test_bounded_reasoner_rejects_unsupported_data_diagnosis(registry) -> None: 
 
     assert trace.agent_diagnosis is None
     assert trace.diagnosis_code is not None
-    assert trace.usage.llm_calls == 1
+    assert trace.usage.llm_calls == 0
 
 
 def test_inspect_values_uses_live_bounded_database_evidence(registry) -> None:  # type: ignore[no-untyped-def]
@@ -333,11 +328,9 @@ def test_inspect_values_counts_as_database_probe_in_agent_telemetry(registry) ->
         )
     )
 
-    assert trace.agent_action == "INFORM"
+    assert trace.usage.llm_calls == 0
     assert trace.usage.database_probe_count == 1
-    assert stages == [
-        "recovery_reasoning", "recovery_values", "recovery_reasoning", "recovery_decision"
-    ]
+    assert stages == ['recovery_checks']
 
 
 def test_agent_observation_is_preserved_when_claim_policy_falls_back(registry) -> None:  # type: ignore[no-untyped-def]
@@ -356,8 +349,8 @@ def test_agent_observation_is_preserved_when_claim_policy_falls_back(registry) -
     )
 
     assert trace.agent_action is None
-    assert any(item.startswith("observation-1 inspect_values:") for item in trace.evidence)
-    assert trace.usage.database_probe_count == 1
+    assert trace.usage.database_probe_count == 0
+    assert trace.usage.llm_calls == 0
 
 
 def test_deterministic_filter_probes_use_shared_request_budget(registry) -> None:  # type: ignore[no-untyped-def]
@@ -431,13 +424,8 @@ def test_recovery_supplies_verified_temporal_coverage(registry) -> None:  # type
             model="test-model",
         )
     )
-    assert reasoner.calls == 2
-    assert [call.tool for call in agent_trace.tool_calls] == ["inspect_schema"]
-    assert agent_trace.tool_calls[0].evidence_id == "observation-1"
-    assert agent_trace.agent_action == "INFORM"
-    assert agent_trace.claims[0].evidence_ids == ["observation-1"]
-    assert agent_trace.evidence[0].startswith("failure-1 NULL_RESULT")
-    assert agent_trace.usage.llm_calls == 2
+    assert reasoner.calls == agent_trace.usage.llm_calls == 0
+    assert any(call.tool == 'inspect_temporal_coverage' for call in agent_trace.tool_calls)
 
 
 def test_recovery_graph_uses_schema_tool_for_unknown_column(registry) -> None:  # type: ignore[no-untyped-def]
