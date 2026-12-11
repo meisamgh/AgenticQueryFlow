@@ -14,6 +14,82 @@ from semantic_text2sql.run_history import RunHistoryStore
 from semantic_text2sql.runtime import RequestBudget
 
 
+@pytest.mark.parametrize("invented", [False, True])
+def test_real_crew_investigates_join_grain(registry: Any, invented: bool) -> None:
+    if os.getenv("TEXT2SQL_TEST_REAL_CREW") != "true":
+        pytest.skip("Requires the real CrewAI runtime")
+    import re
+
+    from semantic_text2sql.crew_evidence import active_evidence_reviewer
+    from semantic_text2sql.recovery import RecoveryCoordinator, RecoveryTools
+
+    budget = RequestBudget(60)
+    tools = RecoveryTools(registry, "shop", registry.inspect("shop"), None, budget=budget)
+
+    class Scripted:
+        calls = 0
+
+        async def complete_detailed(self, model: str, prompt: str) -> tuple[str, TokenUsage]:
+            self.calls += 1
+            if self.calls == 1:
+                return (
+                    "Thought: Check how the join affects customer grain.\n"
+                    "Action: Ask question to coworker\n"
+                    'Action Input: {"coworker":"Data Expert","question":"Measure customer grain",'
+                    '"context":"Compare counts for the actual join"}'
+                ), TokenUsage()
+            if self.calls == 2:
+                return (
+                    "Thought: Count the joined records.\nAction: Inspect actual join grain\n"
+                    'Action Input: {"table":"customers","column":"customer_id"}'
+                ), TokenUsage()
+            ids = re.findall(r"evidence_id[^a-f0-9]+([a-f0-9]{32})", prompt)
+            assert ids
+            if self.calls == 3:
+                assert "joined_rows" in prompt
+                return f"Final Answer: Join counts evidence_id: {ids[-1]}", TokenUsage()
+            identity = "invented" if invented else ids[-1]
+            return "Final Answer: " + json.dumps({
+                "action": "INFORM", "diagnosis_code": "JOIN",
+                "diagnosis_summary": "The aggregate is inflated.",
+                "confidence": 1, "evidence_ids": [identity], "repair_instruction": None,
+                "requires_human_review": False,
+                "claims": [{"claim_type": "JOIN_EFFECT", "value": "ROW_MULTIPLICATION",
+                            "table": "customers", "column": "customer_id",
+                            "statement": "The aggregate is inflated.", "evidence_ids": [identity]}],
+            }), TokenUsage()
+
+    scripted = Scripted()
+
+    async def review(packet: str) -> Any:
+        assert tools.database_probe_count == 0
+        notes, _, ledger = await consult(
+            packet, scripted, "test", "test", budget, hierarchical=True,
+            evidence=packet, require_durable=False,
+        )
+        return notes, ledger
+
+    token = active_evidence_reviewer.set(review)
+    try:
+        trace = asyncio.run(RecoveryCoordinator(tools).ainvestigate(
+            question="Check customer-level join multiplication",
+            failed_sql=("SELECT SUM(o.amount) FROM customers c JOIN orders o "
+                        "ON c.customer_id = o.customer_id WHERE c.country = 'Germany'"),
+            failure_code="CORRECTNESS_REVIEW_SCHEMA", failure_message="Check join grain",
+            mode="CORRECTNESS", allowed_tables=["customers", "orders"],
+            specialist_columns={"customers": {"customer_id", "country"},
+                                "orders": {"amount", "customer_id"}},
+            budget=budget,
+        ))
+    finally:
+        active_evidence_reviewer.reset(token)
+    assert trace.agent_action == ("ESCALATE" if invented else "INFORM")
+    assert trace.usage.database_probe_count == 1 and scripted.calls == 4
+    if not invented:
+        assert trace.diagnosis_summary and "2 rows for 1 distinct" in trace.diagnosis_summary
+        assert "not aggregate inflation" in trace.diagnosis_summary
+
+
 def test_hierarchy_requires_durable_budget() -> None:
     notes, _, ledger = asyncio.run(
         consult("Compare cohorts", None, "test", "test", RequestBudget(60), hierarchical=True)

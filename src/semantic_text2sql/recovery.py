@@ -279,6 +279,20 @@ def _verified_specialist_fact(
                     f"The approved relationship links {source}.{column} to {claim.value}. "
                     "This does not establish the effect of the executed join on row counts."
                 )
+    if claim.claim_type == "JOIN_EFFECT" and observation.tool == "join_grain":
+        if (table, column) != (observation.table, observation.column):
+            return None
+        if claim.value == "ROW_MULTIPLICATION" and data["joined_rows"] > data["retained_keys"]:
+            return (
+                f"The join produced {data['joined_rows']} rows for "
+                f"{data['retained_keys']} distinct {table}.{column} keys. "
+                "This establishes row multiplication, not aggregate inflation."
+            )
+        if claim.value == "LEFT_ROWS_DROPPED" and data["before_rows"] > data["retained_keys"]:
+            return (
+                f"The join excluded {data['before_rows'] - data['retained_keys']} "
+                f"filtered {table} records."
+            )
     if claim.claim_type == "NULL_CAUSE" and observation.tool == "aggregate_inputs":
         if (table, column, claim.value) == (
             observation.table, observation.column, "EMPTY_INPUT",
@@ -628,6 +642,8 @@ class RecoveryTools:
             if tool == "column_metadata":
                 metadata = self.inspect_schema_rich([table], {table: [column]})
                 finding = {"type": metadata["tables"][table]["columns"][column]["type"]}
+            elif tool == "join_grain":
+                finding = self._join_grain(candidate, table, column, scope)
             elif tool == "aggregate_inputs":
                 if not validate_sql(
                     candidate, self.schema, dialect=self.schema.dialect,
@@ -704,6 +720,71 @@ class RecoveryTools:
 
         return invoke
 
+
+    def _join_grain(
+        self, candidate: str, table: str, column: str, scope: dict[str, set[str]],
+    ) -> dict[str, int]:
+        """Measure the effect of one join on the filtered left primary-key grain."""
+        dialect = self.schema.dialect
+        if not validate_sql(candidate, self.schema, dialect=dialect, allowed_tables=set(scope),
+                            allowed_columns=scope).valid:
+            raise ValueError("The original join is outside the authorized scope.")
+        tree = parse_one(candidate, read=dialect)
+        if not isinstance(tree, exp.Select):
+            raise ValueError("Expected one SELECT.")
+        source = tree.args.get("from_")
+        left = source.this if isinstance(source, exp.From) else None
+        joins = tree.args.get("joins") or []
+        if (not isinstance(left, exp.Table) or left.name != table or len(joins) != 1
+                or not isinstance(joins[0].this, exp.Table)
+                or left.alias_or_name == joins[0].this.alias_or_name
+                or len(list(tree.find_all(exp.Table))) != 2
+                or any(tree.args.get(key) for key in
+                       ("with_", "group", "having", "qualify", "distinct", "offset"))
+                or any(tree.find(kind) for kind in (exp.Subquery, exp.Window))
+                or joins[0].side not in {"", "LEFT"} or joins[0].kind not in {"", "INNER", "OUTER"}
+                or not isinstance(joins[0].args.get("on"), exp.EQ)):
+            raise ValueError("This diagnostic requires one simple inner or left equality join.")
+        info = next(item for item in self.schema.tables if item.name == table)
+        if [item.name for item in info.columns if item.primary_key] != [column]:
+            raise ValueError("The requested grain must be the left table's single primary key.")
+        where = tree.args.get("where")
+        if where and not all(
+            isinstance(term, (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE))
+            and isinstance(term.left, exp.Column) and term.left.table == left.alias_or_name
+            and isinstance(term.right, exp.Literal)
+            for term in _split_and(where.this)
+        ):
+            raise ValueError("Only explicitly qualified left-side filters can be preserved.")
+        key = exp.column(column, table=left.alias_or_name, quoted=True)
+        tree.set("expressions", [
+            exp.Count(this=exp.Star()),
+            exp.Count(this=exp.Distinct(expressions=[key])),
+        ])
+        tree.set("order", None)
+        tree.set("limit", None)
+
+        before = tree.copy()
+        before.set("joins", None)
+        before.select(exp.Literal.number(0), append=True, copy=False)
+        tree.select(exp.Literal.number(1), append=True, copy=False)
+        # One statement gives both counts the same database snapshot.
+        statement = before.union(tree, distinct=False).sql(dialect=dialect)
+        result = self.query_database(
+            statement, allowed_tables=list(scope), allowed_columns=scope,
+        )
+        rows = result["rows"]
+        if (result["truncated"] or len(rows) != 2 or any(
+            len(row) != 3 or not all(type(value) is int for value in row) for row in rows
+        )):
+            raise ValueError("Join counts were unavailable.")
+        phases = {row[2]: row for row in rows}
+        if phases.keys() != {0, 1}:
+            raise ValueError("Join count phases were unavailable.")
+        return {
+            "before_rows": int(phases[0][0]), "joined_rows": int(phases[1][0]),
+            "retained_keys": int(phases[1][1]),
+        }
 
     def inspect_profiles(self, tables: list[str]) -> list[dict[str, Any]]:
         if self.profile is None:

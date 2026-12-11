@@ -213,6 +213,11 @@ async def consult(
                 """Count rows and non-NULL inputs under the failed aggregate's actual filters."""
                 return investigate("aggregate_inputs", table=table, column=column)
 
+            @tool("Inspect actual join grain")
+            def inspect_join_grain(table: str, column: str) -> str:
+                """Measure one join's effect on the left table's authorized primary key."""
+                return investigate("join_grain", table=table, column=column)
+
             @tool("Check data availability")
             def check_data_availability(table: str, column: str) -> str:
                 """Check whether an authorized column contains any non-NULL data."""
@@ -313,6 +318,7 @@ async def consult(
                           check_data_availability, check_temporal_coverage,
                           inspect_filter_selectivity,
                           inspect_aggregate_inputs,
+                          inspect_join_grain,
                       ] if specialist_tool else [])] if evidence else []),
                       max_iter=2, max_retry_limit=0, allow_delegation=False),
                 Agent(role="Schema Expert", goal="Identify required schema evidence",
@@ -344,7 +350,9 @@ async def consult(
                        "mapping. For a direct scalar aggregate repair, cite the approved metric "
                        "definition and include a METRIC_DEFINITION claim matching the accepted "
                        "contract. Preserve aliases, filters and all unrelated clauses. "
-                       "Do not propose any other structural edit; inform or escalate instead."
+                       "For JOIN_EFFECT use actual join-grain evidence with ROW_MULTIPLICATION "
+                       "or LEFT_ROWS_DROPPED as the claim value. Do not equate that observation "
+                       "with erroneous aggregation. Do not propose any other structural edit."
                        if recovery_decisions is not None else
                        "Return concise checks citing schema, contract, relationships or findings.")
                     if evidence else

@@ -21,6 +21,34 @@ from semantic_text2sql.recovery import (
 from semantic_text2sql.runtime import RequestBudget
 
 
+def test_actual_join_counts_and_authorization(registry: Any) -> None:
+    budget = RequestBudget(10)
+    tools = RecoveryTools(registry, "shop", registry.inspect("shop"), None, budget=budget)
+    sql = ("SELECT SUM(o.amount) FROM customers c JOIN orders o "
+           "ON c.customer_id = o.customer_id WHERE c.country = 'Germany'")
+    findings: list[SpecialistEvidence] = []
+    inspect = tools.scoped_specialist(
+        question="Check customer grain", candidate=sql, glossary=None, findings=findings,
+        columns={"customers": {"customer_id", "country"}, "orders": {"amount", "customer_id"}},
+    )
+    args = {"table": "customers", "column": "customer_id"}
+
+    async def verify() -> None:
+        evidence = await inspect("join_grain", args)
+        assert evidence.finding == {"before_rows": 1, "joined_rows": 2, "retained_keys": 1}
+        assert (await inspect("join_grain", args)).evidence_id == evidence.evidence_id
+        assert budget.database_calls == 1
+        denied = tools.scoped_specialist(
+            question="Check customer grain", candidate=sql, glossary=None, findings=[],
+            columns={"customers": {"customer_id", "country"}, "orders": {"customer_id"}},
+        )
+        with pytest.raises(ValueError, match="outside the authorized scope"):
+            await denied("join_grain", args)
+        assert budget.database_calls == 1
+
+    asyncio.run(verify())
+
+
 def test_approved_aggregate_repair_preserves_filter_and_alias(registry: Any) -> None:
     schema = registry.inspect("shop")
     metric = ApprovedMetricDefinition(id="total", formula="SUM(amount)", source_relation="orders")
