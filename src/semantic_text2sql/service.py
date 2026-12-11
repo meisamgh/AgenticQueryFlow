@@ -548,6 +548,7 @@ class TextToSQLService:
                 ),
                 allowed_tables=proposed_tables,
                 mode=review_mode,
+                semantic_contract=contract,
                 existing_context={
                     "row_count": generated.row_count, "columns": generated.columns,
                     "truncated": generated.truncated,

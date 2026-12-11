@@ -467,7 +467,7 @@ class TextToSQLAgent:
             ):
                 validation = validation.model_copy(update={
                     "valid": False, "code": "UNVERIFIED_FILTER_REPAIR",
-                    "message": "A verified value correction may not change other SQL clauses.",
+                    "message": "A verified correction may not change unrelated SQL clauses.",
                 })
             if validation.valid:
                 findings = validate_sql_semantics(
@@ -691,6 +691,7 @@ class TextToSQLAgent:
                         ],
                     },
                     specialist_columns=authorized_columns,
+                    semantic_contract=semantic_contract,
                     progress=progress,
                     allowed_tables=[table.name for table in retrieved_schema.tables],
                     completer=self.model,
@@ -700,6 +701,9 @@ class TextToSQLAgent:
                 )
                 if recovery_trace.agent_action in {"INFORM", "ESCALATE"}:
                     break
+                if recovery_trace.verified_replacement_sql:
+                    request = request.model_copy()
+                    request._verified_replacement_sql = recovery_trace.verified_replacement_sql
                 if recovery_trace.failure_category != "provider":
                     feedback += "\n\n" + recovery_feedback(recovery_trace)
             category = failure_context_category(validation.code)

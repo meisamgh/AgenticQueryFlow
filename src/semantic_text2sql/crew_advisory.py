@@ -208,6 +208,11 @@ async def consult(
                 """Count NULL values in one authorized column."""
                 return investigate("nulls", table=table, column=column)
 
+            @tool("Inspect filtered aggregate inputs")
+            def inspect_aggregate_inputs(table: str, column: str) -> str:
+                """Count rows and non-NULL inputs under the failed aggregate's actual filters."""
+                return investigate("aggregate_inputs", table=table, column=column)
+
             @tool("Check data availability")
             def check_data_availability(table: str, column: str) -> str:
                 """Check whether an authorized column contains any non-NULL data."""
@@ -307,6 +312,7 @@ async def consult(
                           inspect_column_values, resolve_filter_value, inspect_nulls,
                           check_data_availability, check_temporal_coverage,
                           inspect_filter_selectivity,
+                          inspect_aggregate_inputs,
                       ] if specialist_tool else [])] if evidence else []),
                       max_iter=2, max_retry_limit=0, allow_delegation=False),
                 Agent(role="Schema Expert", goal="Identify required schema evidence",

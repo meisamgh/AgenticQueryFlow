@@ -11,9 +11,53 @@ from semantic_text2sql.crew_evidence import (
     active_specialist_tool,
 )
 from semantic_text2sql.glossary import BusinessGlossary
-from semantic_text2sql.models import RecoveryClaim
-from semantic_text2sql.recovery import RecoveryCoordinator, RecoveryTools, _verified_specialist_fact
+from semantic_text2sql.models import ApprovedMetricDefinition, RecoveryClaim, SemanticContract
+from semantic_text2sql.recovery import (
+    RecoveryCoordinator,
+    RecoveryTools,
+    _approved_aggregate_repair,
+    _verified_specialist_fact,
+)
 from semantic_text2sql.runtime import RequestBudget
+
+
+def test_approved_aggregate_repair_preserves_filter_and_alias(registry: Any) -> None:
+    schema = registry.inspect("shop")
+    metric = ApprovedMetricDefinition(id="total", formula="SUM(amount)", source_relation="orders")
+    contract = SemanticContract(approved_metrics=[metric])
+    claim = RecoveryClaim(
+        claim_type="METRIC_DEFINITION", metric_id="total", table="orders", value="SUM(amount)",
+        statement="Approved total.", evidence_ids=["approved-definition"],
+    )
+    sql = "SELECT AVG(o.amount) AS total FROM orders AS o WHERE o.customer_id = 1"
+    scope = {"orders": {"amount", "customer_id"}}
+    repaired = _approved_aggregate_repair(sql, schema, contract, scope, claim)
+    assert repaired == "SELECT SUM(o.amount) AS total FROM orders AS o WHERE o.customer_id = 1"
+    assert registry.execute("shop", repaired, max_rows=1)[1] == [[150.0]]
+    assert _approved_aggregate_repair(sql, schema, contract, {"orders": {"amount"}}, claim) is None
+    wrong = claim.model_copy(update={"value": "MAX(amount)"})
+    assert _approved_aggregate_repair(sql, schema, contract, scope, wrong) is None
+
+
+def test_filtered_aggregate_inputs_use_actual_predicates(registry: Any) -> None:
+    budget = RequestBudget(10)
+    tools = RecoveryTools(registry, "shop", registry.inspect("shop"), None, budget=budget)
+    inspect = tools.scoped_specialist(
+        question="Total for customer 999",
+        candidate="SELECT SUM(amount) FROM orders WHERE customer_id = 999",
+        columns={"orders": {"amount", "customer_id"}}, glossary=None, findings=[],
+    )
+    args = {"table": "orders", "column": "amount"}
+    evidence = asyncio.run(inspect("aggregate_inputs", args))
+    assert evidence.finding == {"input_rows": 0, "non_null_inputs": 0}
+    claim = RecoveryClaim(
+        claim_type="NULL_CAUSE", table="orders", column="amount", value="EMPTY_INPUT",
+        statement="Untrusted explanation.", evidence_ids=[evidence.evidence_id],
+    )
+    assert _verified_specialist_fact(claim, evidence) == (
+        "The query's filters left no input rows for the aggregate."
+    )
+    assert budget.database_calls == 1
 
 
 def test_join_and_null_claims_report_only_observed_facts() -> None:

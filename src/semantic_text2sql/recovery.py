@@ -142,6 +142,65 @@ def _specialist_failure_scope(
     return {table: fields for table, fields in columns.items() if table.casefold() in allowed}
 
 
+def _approved_aggregate_repair(
+    sql: str, schema: SchemaInfo, contract: SemanticContract,
+    columns: dict[str, set[str]], claim: RecoveryClaim,
+) -> str | None:
+    """Prove a single direct aggregate substitution; do not infer missing semantics."""
+    metrics = contract.approved_metrics
+    if len(metrics) != 1 or claim.claim_type != "METRIC_DEFINITION":
+        return None
+    metric = metrics[0]
+    if (metric.id, metric.source_relation, metric.formula) != (
+        claim.metric_id, claim.table, claim.value,
+    ):
+        return None
+    if not validate_sql(sql, schema, dialect=schema.dialect, allowed_tables=set(columns),
+                        allowed_columns=columns).valid:
+        return None
+    try:
+        tree = parse_one(sql, read=schema.dialect)
+        formula = parse_one(metric.formula, read=schema.dialect)
+    except SqlglotError:
+        return None
+    if not isinstance(tree, exp.Select) or len(tree.expressions) != 1:
+        return None
+    if any(tree.args.get(key) for key in ("joins", "group", "having", "with_", "qualify")):
+        return None
+    tables = list(tree.find_all(exp.Table))
+    if (len(tables) != 1 or tables[0].name.casefold() != metric.source_relation.casefold()
+            or any(tree.find(kind) for kind in (exp.Subquery, exp.Window, exp.SetOperation))):
+        return None
+    projection = tree.expressions[0].unalias()
+    if not isinstance(projection, (exp.Sum, exp.Avg, exp.Min, exp.Max)) or not isinstance(
+        formula, (exp.Sum, exp.Avg, exp.Min, exp.Max),
+    ):
+        return None
+    if not isinstance(projection.this, exp.Column) or not isinstance(formula.this, exp.Column):
+        return None
+    if formula.this.db or formula.this.catalog or (
+        formula.this.table
+        and formula.this.table.casefold() != metric.source_relation.casefold()
+    ):
+        return None
+    if not any(item.status == "FAIL" and item.code == "APPROVED_METRIC_INPUT_MISMATCH"
+               for item in validate_sql_semantics(sql, contract, dialect=schema.dialect)):
+        return None
+    formula.set("this", exp.Column(
+        this=formula.this.this.copy(), table=exp.to_identifier(tables[0].alias_or_name),
+    ))
+    projection.replace(formula)
+    replacement = tree.sql(dialect=schema.dialect)
+    if not validate_sql(replacement, schema, dialect=schema.dialect, allowed_tables=set(columns),
+                        allowed_columns=columns).valid:
+        return None
+    findings = validate_sql_semantics(replacement, contract, dialect=schema.dialect)
+    if (any(item.status != "PASS" for item in findings)
+            or not any(item.code == "APPROVED_METRIC_INPUT_MATCH" for item in findings)):
+        return None
+    return replacement
+
+
 def _verified_specialist_fact(
     claim: RecoveryClaim, observation: SpecialistEvidence,
 ) -> str | None:
@@ -170,6 +229,15 @@ def _verified_specialist_fact(
                     f"The approved relationship links {source}.{column} to {claim.value}. "
                     "This does not establish the effect of the executed join on row counts."
                 )
+    if claim.claim_type == "NULL_CAUSE" and observation.tool == "aggregate_inputs":
+        if (table, column, claim.value) == (
+            observation.table, observation.column, "EMPTY_INPUT",
+        ) and data.get("input_rows") == 0:
+            return "The query's filters left no input rows for the aggregate."
+        if (table, column, claim.value) == (
+            observation.table, observation.column, "ALL_INPUTS_NULL",
+        ) and data.get("input_rows", 0) > 0 and data.get("non_null_inputs") == 0:
+            return f"Every input to the aggregate was NULL in {table}.{column}."
     if (table, column) != (observation.table, observation.column):
         return None
     aggregate = data.get("aggregate")
@@ -510,6 +578,39 @@ class RecoveryTools:
             if tool == "column_metadata":
                 metadata = self.inspect_schema_rich([table], {table: [column]})
                 finding = {"type": metadata["tables"][table]["columns"][column]["type"]}
+            elif tool == "aggregate_inputs":
+                if not validate_sql(
+                    candidate, self.schema, dialect=self.schema.dialect,
+                    allowed_tables=set(scope), allowed_columns=scope,
+                ).valid:
+                    raise ValueError("The original aggregate is outside the authorized scope.")
+                tree = parse_one(candidate, read=self.schema.dialect)
+                tables = list(tree.find_all(exp.Table))
+                if (not isinstance(tree, exp.Select) or len(tables) != 1
+                        or tables[0].name != table or len(tree.expressions) != 1
+                        or any(tree.args.get(key) for key in
+                               ("joins", "group", "having", "with_", "offset", "qualify"))
+                        or tree.find(exp.Subquery)):
+                    raise ValueError("This diagnostic requires a direct scalar aggregate.")
+                aggregate = tree.expressions[0].unalias()
+                if (not isinstance(aggregate, (exp.Sum, exp.Avg, exp.Min, exp.Max))
+                        or not isinstance(aggregate.this, exp.Column)
+                        or aggregate.this.name != column):
+                    raise ValueError("The column is not the scalar aggregate input.")
+                tree.set("expressions", [
+                    exp.Count(this=exp.Star()), exp.Count(this=aggregate.this.copy()),
+                ])
+                tree.set("order", None)
+                tree.set("limit", None)
+                result = self.query_database(
+                    tree.sql(dialect=self.schema.dialect), allowed_tables=list(scope),
+                    allowed_columns=scope,
+                )
+                rows = result["rows"]
+                if (result["truncated"] or len(rows) != 1 or len(rows[0]) != 2
+                        or not all(type(count) is int for count in rows[0])):
+                    raise ValueError("Aggregate input counts were unavailable.")
+                finding = {"input_rows": rows[0][0], "non_null_inputs": rows[0][1]}
             elif tool == "resolve_filter_value":
                 value = args.get("value", "")
                 mapped = _verified_alias_candidate(candidate, self.schema.dialect, question,
@@ -852,6 +953,7 @@ class RecoveryCoordinator:
         specialist_columns: dict[str, set[str]] | None = None,
         glossary: BusinessGlossary | None = None,
         existing_context: dict[str, Any] | None = None,
+        semantic_contract: SemanticContract | None = None,
     ) -> RecoveryTrace:
         """Send available evidence to CrewAI without pre-running diagnostic queries."""
 
@@ -993,6 +1095,16 @@ class RecoveryCoordinator:
             verified_ids = {item.evidence_id for item in observations
                             if item.tool == "resolve_filter_value"
                             and "replacement_sql" in item.finding}
+            metric_repair = None
+            if (decision is not None and decision.action == "REPAIR" and supported_claims
+                    and valid_citations and not decision.requires_human_review
+                    and self.tools.remaining_seconds() > 0 and not replacements
+                    and semantic_contract is not None and len(fact_claims) == 1
+                    and set(fact_claims[0].evidence_ids) <= set(decision.evidence_ids)):
+                metric_repair = _approved_aggregate_repair(
+                    failed_sql, self.tools.schema, semantic_contract, scoped_columns,
+                    fact_claims[0],
+                )
             if (decision is not None and decision.action == "REPAIR"
                     and not decision.requires_human_review and supported_claims and valid_citations
                     and bool(set(decision.evidence_ids) & verified_ids)
@@ -1003,6 +1115,14 @@ class RecoveryCoordinator:
                     "repair_instruction": "Apply the verified literal-only filter correction.",
                     "repair_applicability": "SUPPORTED", "requires_human_review": False,
                     "verified_replacement_sql": replacements.pop(),
+                }
+            elif metric_repair is not None:
+                update = {
+                    "agent_action": "REPAIR", "diagnosis_code": "VERIFIED_AGGREGATE_REPAIR",
+                    "diagnosis_summary": "The aggregate did not implement the approved metric.",
+                    "repair_instruction": "Apply the verified aggregate: " + metric_repair,
+                    "repair_applicability": "SUPPORTED",
+                    "verified_replacement_sql": metric_repair, "claims": fact_claims,
                 }
             elif (decision is not None and decision.action == "INFORM" and supported_claims
                   and valid_citations and fact_claims and not claims
