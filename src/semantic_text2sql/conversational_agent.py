@@ -800,11 +800,18 @@ class ConversationalAnalyticsAgent:
         completer = self.crew_completers.get(provider)
         if completer is None:
             return [], []
-        candidate = json.loads(packet).get("candidate_sql")
-        if candidate and candidate in self._reviewed_candidates:
+        from hashlib import sha256
+
+        payload = json.loads(packet)
+        # Budget counters change as calls are spent; they are not new evidence.
+        for observation in payload.get("evidence", {}).get("diagnostics", []):
+            for key in ("remaining_seconds", "remaining_probes", "remaining_model_calls",
+                        "remaining_database_calls"):
+                observation.pop(key, None)
+        identity = sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        if identity in self._reviewed_candidates:
             return [], []
-        if candidate:
-            self._reviewed_candidates.add(candidate)
+        self._reviewed_candidates.add(identity)
 
         async def record(event: dict[str, Any]) -> None:
             if self.workflow_journal and self._durable_id:

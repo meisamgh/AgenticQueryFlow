@@ -482,6 +482,8 @@ class RecoveryTools:
                 ):
                     raise ValueError("Temporal coverage requires a profiled temporal column.")
                 finding = self.specialist_probe(table, column, tool, value)
+                if tool == "exists":
+                    finding = {**finding, "value": value}
             observation = SpecialistEvidence(
                 specialist="Data Expert", tool=tool, datasource=self.db_id,
                 source="bounded live database probe", table=table, column=column, finding=finding,
@@ -878,6 +880,44 @@ class RecoveryCoordinator:
             finally:
                 active_recovery_decision.reset(decision_token)
             decision = decisions[0] if decisions else None
+            exact: list[dict[str, Any]] = [
+                {"evidence_id": item.evidence_id, "tool": "inspect_values", "result": {
+                    "table": item.table, "column": item.column, "value": item.finding["value"],
+                    "mode": "EXACT", "exact_match": item.finding["exists"],
+                }}
+                for item in observations if item.tool == "exists"
+            ]
+            claims = _validated_claims(
+                [claim.model_dump() for claim in decision.claims] if decision else [],
+                exact, require_tool_evidence=True,
+            )
+            supported_claims = (
+                decision is not None and len(claims) == len(decision.claims)
+                and all(claim.claim_type in {"VALUE_EXISTS", "VALUE_ABSENT"} for claim in claims)
+                and all(any(
+                    item["evidence_id"] in claim.evidence_ids
+                    and item["result"]["value"] == claim.value
+                    and _exact_value_observation_matches(
+                        claim, item, claim.claim_type == "VALUE_EXISTS",
+                    ) for item in exact
+                ) for claim in claims)
+            )
+            known_ids = {item.evidence_id for item in observations}
+            valid_citations = decision is not None and set(decision.evidence_ids) <= known_ids
+            absent = next((
+                claim.model_copy(update={"statement": (
+                    f"No matching record exists for {claim.column} = {claim.value} "
+                    f"in the authorized table {claim.table}."
+                )})
+                for claim in claims if claim.claim_type == "VALUE_ABSENT"
+                and any(
+                    item["evidence_id"] in claim.evidence_ids
+                    and _verified_absent_requested_key(
+                        question, failed_sql, self.tools.schema, item["tool"], item["result"],
+                    )
+                    for item in exact
+                )
+            ), None)
             replacements = {item.finding["replacement_sql"] for item in observations
                             if item.tool == "resolve_filter_value"
                             and item.finding.get("canonical_value_exists") is True
@@ -887,8 +927,8 @@ class RecoveryCoordinator:
                             if item.tool == "resolve_filter_value"
                             and "replacement_sql" in item.finding}
             if (decision is not None and decision.action == "REPAIR"
-                    and not decision.requires_human_review and not decision.claims
-                    and bool(decision.evidence_ids) and set(decision.evidence_ids) <= verified_ids
+                    and not decision.requires_human_review and supported_claims and valid_citations
+                    and bool(set(decision.evidence_ids) & verified_ids)
                     and len(replacements) == 1 and self.tools.remaining_seconds() > 0):
                 update = {
                     "agent_action": "REPAIR", "diagnosis_code": "VERIFIED_FILTER_MAPPING",
@@ -896,6 +936,14 @@ class RecoveryCoordinator:
                     "repair_instruction": "Apply the verified literal-only filter correction.",
                     "repair_applicability": "SUPPORTED", "requires_human_review": False,
                     "verified_replacement_sql": replacements.pop(),
+                }
+            elif (decision is not None and decision.action == "INFORM" and supported_claims
+                  and valid_citations and absent is not None and not decision.requires_human_review
+                  and not decision.repair_instruction):
+                update = {
+                    "agent_action": "INFORM", "requires_human_review": False,
+                    "diagnosis_code": "REQUESTED_KEY_ABSENT",
+                    "diagnosis_summary": absent.statement, "claims": [absent],
                 }
             elif (decision is not None and decision.action == "INFORM"
                   and not decision.requires_human_review and not decision.claims

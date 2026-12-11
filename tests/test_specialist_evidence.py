@@ -3,10 +3,52 @@ from typing import Any
 
 import pytest
 
-from semantic_text2sql.crew_evidence import active_evidence_reviewer
+from semantic_text2sql.crew_evidence import (
+    CrewRecoveryDecision,
+    active_evidence_reviewer,
+    active_recovery_decision,
+    active_specialist_tool,
+)
 from semantic_text2sql.glossary import BusinessGlossary
 from semantic_text2sql.recovery import RecoveryCoordinator, RecoveryTools
 from semantic_text2sql.runtime import RequestBudget
+
+
+@pytest.mark.parametrize("invented", [False, True])
+def test_inform_requires_verified_requested_entity(registry: Any, invented: bool) -> None:
+    tools = RecoveryTools(registry, "shop", registry.inspect("shop"), None)
+
+    async def reviewer(_: str) -> Any:
+        inspect, decisions = active_specialist_tool.get(), active_recovery_decision.get()
+        assert inspect is not None and decisions is not None
+        evidence = await inspect("exists", {
+            "table": "customers", "column": "customer_id", "value": "999",
+        })
+        citation = "invented" if invented else evidence.evidence_id
+        decisions.append(CrewRecoveryDecision.model_validate({
+            "action": "INFORM", "diagnosis_code": "ABSENT", "diagnosis_summary": "Not found",
+            "confidence": 1, "evidence_ids": [citation], "repair_instruction": None,
+            "requires_human_review": False,
+            "claims": [{"claim_type": "VALUE_ABSENT", "statement": "Untrusted prose",
+                        "table": "customers", "column": "customer_id", "value": "999",
+                        "evidence_ids": [citation]}],
+        }))
+        return [], []
+
+    token = active_evidence_reviewer.set(reviewer)
+    try:
+        trace = asyncio.run(RecoveryCoordinator(tools).ainvestigate(
+            question="Find customer ID 999",
+            failed_sql="SELECT name FROM customers WHERE customer_id = 999",
+            failure_code="ZERO_RESULT", failure_message="No matching rows",
+            allowed_tables=["customers"], specialist_columns={"customers": {"customer_id"}},
+            mode="ZERO_RESULT",
+        ))
+    finally:
+        active_evidence_reviewer.reset(token)
+    assert trace.agent_action == ("ESCALATE" if invented else "INFORM")
+    assert trace.usage.database_probe_count == 1
+    assert all(claim.statement != "Untrusted prose" for claim in trace.claims)
 
 
 def test_specialist_probes_are_bound_scoped_and_metered(registry: Any) -> None:
@@ -25,7 +67,7 @@ def test_specialist_probes_are_bound_scoped_and_metered(registry: Any) -> None:
         evidence = await inspect("exists", {
             "table": "customers", "column": "country", "value": "Germany' OR 1=1 --",
         })
-        assert evidence.finding == {"exists": False}
+        assert evidence.finding == {"exists": False, "value": "Germany' OR 1=1 --"}
         assert evidence.datasource == "shop" and budget.database_calls == 1
         repeated = await inspect("exists", {
             "table": "customers", "column": "country", "value": "Germany' OR 1=1 --",

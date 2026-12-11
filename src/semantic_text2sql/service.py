@@ -146,6 +146,16 @@ class TextToSQLService:
                 failure_message="User requested evidence-based correctness verification.",
                 allowed_tables=previous_approved_tables or [table.name for table in schema.tables],
                 mode="CORRECTNESS",
+                specialist_columns={
+                    table.name.casefold(): {column.name.casefold() for column in table.columns}
+                    for table in schema.tables
+                    if previous_approved_tables and table.name in previous_approved_tables
+                },
+                glossary=self.glossaries.load(db_id),
+                existing_context={
+                    "contract": semantic_contract.model_dump(mode="json")
+                    if semantic_contract else None,
+                },
                 progress=progress,
                 completer=self.agent.model,
                 provider=os.environ.get("TEXT2SQL_RECOVERY_PROVIDER") or provider,
