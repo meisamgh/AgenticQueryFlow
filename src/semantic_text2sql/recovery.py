@@ -142,6 +142,56 @@ def _specialist_failure_scope(
     return {table: fields for table, fields in columns.items() if table.casefold() in allowed}
 
 
+def _scoped_recovery_contract(
+    contract: SemanticContract | None, scope: dict[str, set[str]], dialect: DatabaseDialect,
+) -> dict[str, Any]:
+    if contract is None:
+        return {}
+
+    def authorized(field: str, default_table: str = "") -> bool:
+        parts = field.casefold().split(".")
+        if len(parts) == 2:
+            return parts[1] in scope.get(parts[0], set())
+        if len(parts) != 1:
+            return False
+        if default_table:
+            return parts[0] in scope.get(default_table.casefold(), set())
+        return sum(parts[0] in columns for columns in scope.values()) == 1
+
+    def safe_metric(metric: ApprovedMetricDefinition) -> bool:
+        try:
+            root = parse_one(metric.formula, read=dialect)
+        except SqlglotError:
+            return False
+        return (
+            root is not None and not root.find(exp.Table)
+            and metric.source_relation.casefold() in scope
+            and all(authorized(col.sql(), metric.source_relation)
+                    for col in root.find_all(exp.Column))
+            and all(authorized(field, metric.source_relation) for field in metric.required_fields)
+            and all(authorized(item.operand, metric.source_relation)
+                    for item in metric.mandatory_filters)
+        )
+
+    return {
+        "aggregation": contract.aggregation,
+        "requires_grouping": contract.requires_grouping,
+        "requires_distinct": contract.requires_distinct,
+        "requires_ordering": contract.requires_ordering,
+        "limit": contract.limit,
+        "required_output_aliases": contract.required_output_aliases,
+        **{key: [field for field in getattr(contract, key) if authorized(field)]
+           for key in ("required_columns", "input_grain", "output_grain", "grain")},
+        **{key: [item.model_dump(mode="json") for item in getattr(contract, key)
+                 if authorized(item.operand)]
+           for key in ("filters", "mandatory_metric_filters", "temporal_boundaries")},
+        "approved_metrics": [
+            item.model_dump(mode="json", exclude={"catalog_identity"})
+            for item in contract.approved_metrics if safe_metric(item)
+        ],
+    }
+
+
 def _approved_aggregate_repair(
     sql: str, schema: SchemaInfo, contract: SemanticContract,
     columns: dict[str, set[str]], claim: RecoveryClaim,
@@ -969,7 +1019,9 @@ class RecoveryCoordinator:
             )
             if (category in {"provider", "safety"}
                     or (mode == "FAILURE" and category == "sql"
-                        and failure_code != "DATABASE_ERROR")
+                        and failure_code not in {
+                            "DATABASE_ERROR", "APPROVED_METRIC_INPUT_MISMATCH",
+                        })
                     or self.tools.remaining_seconds() <= 0):
                 return trace
             if active_evidence_reviewer.get() is None:
@@ -1029,7 +1081,9 @@ class RecoveryCoordinator:
                 notes, ledger = await review_unresolved_recovery(
                     question=question, candidate=failed_sql, dialect=self.tools.schema.dialect,
                     columns=scoped_columns, context={"relationships": relationships},
-                    contract={}, stage="recovery",
+                    contract=_scoped_recovery_contract(
+                        semantic_contract, scoped_columns, self.tools.schema.dialect,
+                    ), stage="recovery",
                     diagnostics=[packet.model_dump(), existing_context or {}],
                     timeout=self.tools.remaining_seconds(),
                     specialist_tool=specialist_tool,

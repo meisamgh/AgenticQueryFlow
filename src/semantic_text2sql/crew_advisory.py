@@ -340,8 +340,11 @@ async def consult(
                     "specialists. Use the actual candidate, schema and contract supplied; "
                     "never invent metadata or approve executability. Reuse completed observations. "
                     + ("Return a structured recovery decision. Cite compatible evidence IDs "
-                       "for every claim. Only propose literal repairs backed by live mapping "
-                       "evidence; otherwise inform or escalate."
+                       "for every claim. For a literal repair, cite a live verified glossary "
+                       "mapping. For a direct scalar aggregate repair, cite the approved metric "
+                       "definition and include a METRIC_DEFINITION claim matching the accepted "
+                       "contract. Preserve aliases, filters and all unrelated clauses. "
+                       "Do not propose any other structural edit; inform or escalate instead."
                        if recovery_decisions is not None else
                        "Return concise checks citing schema, contract, relationships or findings.")
                     if evidence else

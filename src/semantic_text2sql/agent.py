@@ -500,7 +500,8 @@ class TextToSQLAgent:
             candidate_ledger: list[CallLedgerEntry] = []
             collaboration_ledger: list[CallLedgerEntry] = grounding_ledger if number == 1 else []
             advisory_validation_code = validation.code
-            if number == 1 and not request.optimization_required:
+            if (number == 1 and not request.optimization_required
+                    and validation.code != "APPROVED_METRIC_INPUT_MISMATCH"):
                 collaboration_notes, candidate_ledger = await review_unresolved_recovery(
                     question=request.question, candidate=sql, dialect=request.dialect,
                     columns=authorized_columns, context=final_model_context,

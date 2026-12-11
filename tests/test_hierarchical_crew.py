@@ -72,7 +72,11 @@ def test_real_crew_manager_asks_one_selected_specialist(monkeypatch: Any) -> Non
 
 
 @pytest.mark.parametrize("durable", [False, True])
-@pytest.mark.parametrize("scenario", ["metric", "mapping", "invalid_repair", "absent", "simple"])
+@pytest.mark.parametrize("scenario", [
+    "metric", "mapping", "invalid_repair", "absent", "simple",
+    "aggregate", "aggregate_fabricated", "aggregate_altered", "aggregate_wrong_formula",
+    "aggregate_unauthorized",
+])
 def test_http_crew_repairs_candidate(
     tmp_path: Any, monkeypatch: Any, durable: bool, scenario: str, registry: Any,
 ) -> None:
@@ -89,12 +93,17 @@ def test_http_crew_repairs_candidate(
     catalog_dir.mkdir()
     glossary_dir = tmp_path / "glossaries"
     glossary_dir.mkdir()
-    if scenario == "metric":
+    if scenario == "metric" or scenario.startswith("aggregate"):
         metric_dir = tmp_path / "metric"
         metric_dir.mkdir()
         registry, catalog = fixture(metric_dir)
+        if scenario.startswith("aggregate"):
+            gross = next(item for item in catalog.metrics if item.id == "gross_sales")
+            gross.mandatory_filters = catalog.metrics[0].mandatory_filters
+            catalog.metrics = [gross]
         (catalog_dir / "shop.json").write_text(catalog.model_dump_json())
-        question = "What is the net revenue?"
+        question = ("What are gross sales for complete orders?" if scenario.startswith("aggregate")
+                    else "What is the net revenue?")
     elif scenario in {"mapping", "invalid_repair", "absent"}:
         import sqlite3
 
@@ -152,6 +161,19 @@ def test_http_crew_repairs_candidate(
                     sql = "SELECT name FROM customers"
             elif scenario == "simple":
                 sql = "SELECT COUNT(*) AS n FROM customers"
+            elif scenario.startswith("aggregate"):
+                if not generated:
+                    sql = "SELECT AVG(o.amount) AS n FROM orders AS o WHERE o.status = 'complete'"
+                    if scenario == "aggregate_unauthorized":
+                        sql += " AND o.not_authorized > 0"
+                elif len(generated) > 1:
+                    assert scenario == "aggregate_altered"
+                    sql = "SELECT SUM(o.amount) AS n FROM orders AS o"
+                else:
+                    assert "Apply the verified aggregate" in kwargs["feedback"]
+                    sql = "SELECT SUM(o.amount) AS n FROM orders AS o"
+                    if scenario != "aggregate_altered":
+                        sql += " WHERE o.status = 'complete'"
             elif not generated:
                 sql = "SELECT SUM(amount) AS n FROM orders WHERE status = 'complete'"
             else:
@@ -165,7 +187,9 @@ def test_http_crew_repairs_candidate(
         crew_calls = 0
 
         async def complete_structured(self, *args: Any) -> tuple[str, TokenUsage]:
-            if scenario == "invalid_repair" and len(generated) == 2:
+            if (scenario == "invalid_repair" and len(generated) == 2) or (
+                scenario.startswith("aggregate") and generated
+            ):
                 return json.dumps({
                     "action": "ANSWER", "intent": "NEW_QUERY",
                     "answer": "The filter repair could not be verified.",
@@ -178,6 +202,41 @@ def test_http_crew_repairs_candidate(
 
         async def complete_detailed(self, model: str, prompt: str) -> tuple[str, TokenUsage]:
             self.crew_calls += 1
+            if scenario.startswith("aggregate"):
+                import re
+
+                if self.crew_calls == 1:
+                    assert "approved_metrics" in prompt and "SUM(amount)" in prompt
+                    assert "direct scalar aggregate repair" in prompt
+                    return (
+                        "Thought: Verify the approved definition.\n"
+                        "Action: Ask question to coworker\n"
+                        'Action Input: {"coworker":"Business Analyst","question":"Verify metric",'
+                        '"context":"Gross sales on orders"}'
+                    ), TokenUsage()
+                if self.crew_calls == 2:
+                    return (
+                        "Thought: Retrieve the definition.\n"
+                        "Action: Find approved business definitions\nAction Input: {}"
+                    ), TokenUsage()
+                ids = re.findall(r"evidence_id[^a-f0-9]+([a-f0-9]{32})", prompt)
+                assert ids
+                if self.crew_calls == 3:
+                    assert "gross_sales" in prompt
+                    return f"Final Answer: Definition evidence_id: {ids[-1]}", TokenUsage()
+                identity = "fabricated" if scenario == "aggregate_fabricated" else ids[-1]
+                claim_value = "SUM(refund_amount)" if scenario == "aggregate_wrong_formula" else (
+                    "SUM(amount)"
+                )
+                return "Final Answer: " + json.dumps({
+                    "action": "REPAIR", "diagnosis_code": "WRONG_AGGREGATE",
+                    "diagnosis_summary": "Use the approved aggregate.", "confidence": 1,
+                    "claims": [{"claim_type": "METRIC_DEFINITION", "table": "orders",
+                                "metric_id": "gross_sales", "value": claim_value,
+                                "statement": "Approved definition.", "evidence_ids": [identity]}],
+                    "evidence_ids": [identity], "repair_instruction": "Use the approved formula.",
+                    "requires_human_review": False,
+                }), TokenUsage()
             if scenario == "absent":
                 assert "completed_tools" in prompt
                 return "Final Answer: " + json.dumps({
@@ -245,6 +304,25 @@ def test_http_crew_repairs_candidate(
         })
     assert response.status_code == 200
     body = response.json()
+    if scenario.startswith("aggregate"):
+        assert body["generation"], body["message"]
+        response_generation = body["generation"]
+        assert assistant.crew_calls == 4
+        assert generated[0] not in executed
+        if scenario == "aggregate":
+            assert len(generated) == 2, json.dumps(response_generation["recovery"])
+            assert response_generation["rows"] == original_execute(
+                registry, "shop", generated[1], max_rows=10,
+            )[1]
+            assert response_generation["recovery"]["diagnosis_code"] == (
+                "VERIFIED_AGGREGATE_REPAIR"
+            )
+            assert len(generated) == 2 and generated[1] in executed
+        else:
+            assert not response_generation["accepted"]
+            assert not executed
+            assert len(generated) >= 2 if scenario == "aggregate_altered" else len(generated) == 1
+        return
     if scenario == "simple":
         assert body["generation"]["rows"] == [[2]]
         assert assistant.crew_calls == 0
