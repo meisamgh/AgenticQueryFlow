@@ -72,8 +72,8 @@ The assistant never treats a successful SQL execution as proof that a business d
 ## Architecture highlights
 
 **Evidence-triggered CrewAI review.** LangGraph remains the sole orchestrator.
-CrewAI is included in the install; collaboration is disabled by default pending
-comparative evaluation. When enabled it can consult scoped specialists on
+CrewAI is included in the install and enabled by default for eligible unresolved
+cases. Set `TEXT2SQL_CREW_RECOVERY_ENABLED=false` to opt out. It can consult scoped specialists on
 grounding, validation, or recovery findings. Its Data Expert can request
 fixed, authorized probes through the existing recovery executor; it has no
 arbitrary SQL tool. Verified glossary mappings can support narrowly scoped

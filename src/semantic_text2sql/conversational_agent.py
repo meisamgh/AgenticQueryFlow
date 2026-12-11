@@ -789,7 +789,7 @@ class ConversationalAnalyticsAgent:
 
     async def _review_candidate(self, packet: str) -> tuple[list[str], list[CallLedgerEntry]]:
         assert self._request is not None and self._budget is not None
-        if os.getenv("TEXT2SQL_CREW_RECOVERY_ENABLED", "false").casefold() != "true":
+        if os.getenv("TEXT2SQL_CREW_RECOVERY_ENABLED", "true").casefold() != "true":
             return [], []
         if self._budget.max_model_calls - self._budget.model_calls < 7:
             return [], []

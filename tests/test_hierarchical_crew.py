@@ -114,10 +114,10 @@ def test_http_crew_repairs_candidate(
         "TEXT2SQL_PROFILE_ROOT": str(tmp_path / "profiles"),
         "TEXT2SQL_GLOSSARY_ROOT": str(glossary_dir),
         "TEXT2SQL_CONVERSATIONAL_AGENT_ENABLED": "true",
-        "TEXT2SQL_CREW_RECOVERY_ENABLED": "true",
         "TEXT2SQL_EMBEDDING_PRELOAD": "false", "TEXT2SQL_ASSISTANT_PROVIDER": "agentrouter",
     }.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.delenv("TEXT2SQL_CREW_RECOVERY_ENABLED", raising=False)
 
     async def setup() -> None:
         journal = WorkflowCheckpoints(dsn)
