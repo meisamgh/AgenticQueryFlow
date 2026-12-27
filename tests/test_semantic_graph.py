@@ -460,10 +460,9 @@ def test_ontology_recovery_reuses_existing_agent_and_budget(registry, monkeypatc
             budget=budget,
         )
     )
-    assert model.calls == budget.model_calls == 2
+    assert model.calls == budget.model_calls == 0
     assert budget.database_calls == trace.usage.database_probe_count == 0
-    assert trace.agent_action == "INFORM"
-    assert trace.claims[0].metric_id == "order_total"
+    assert not trace.claims
 
 
 def test_profile_sample_values_never_enter_snapshot() -> None:

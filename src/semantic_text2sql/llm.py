@@ -17,6 +17,7 @@ import httpx
 
 from semantic_text2sql.dialects import DatabaseDialect
 from semantic_text2sql.models import ModelProvider, SchemaInfo, StrategyHints, TokenUsage
+from semantic_text2sql.resources import provider_client, provider_post
 from semantic_text2sql.runtime import RequestBudgetExceeded, active_request_budget
 
 logger = logging.getLogger(__name__)
@@ -124,10 +125,11 @@ class OllamaCompleter:
         if output_format is not None:
             payload["format"] = output_format
         try:
-            async with httpx.AsyncClient(
-                timeout=self.timeout_seconds, transport=self.transport,
+            async with provider_client(
+                "ollama", base_url=self.base_url, timeout=self.timeout_seconds,
+                transport=self.transport,
             ) as client:
-                response = await client.post(f"{self.base_url}/api/chat", json=payload)
+                response = await provider_post(client, "/api/chat", json=payload)
             if response.is_error:
                 if (response.status_code == 400 and isinstance(output_format, dict)
                         and "failed to parse grammar" in response.text.lower()):
@@ -434,9 +436,8 @@ class GroqSQLModel:
             raise ModelError("GROQ_API_KEY is not configured.")
         started = perf_counter()
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=self.timeout,
+            async with provider_client(
+                "groq", base_url=self.base_url, timeout=self.timeout,
                 transport=self.transport,
             ) as client:
                 last_rate_response: httpx.Response | None = None
@@ -446,7 +447,7 @@ class GroqSQLModel:
                         budget = active_request_budget()
                         if budget is not None:
                             try:
-                                budget.claim("model")
+                                await budget.reserve("model")
                             except RequestBudgetExceeded:
                                 # A retry denied locally must not hide the actual
                                 # preceding rate-limit response behind a budget error.
@@ -454,7 +455,8 @@ class GroqSQLModel:
                                     last_rate_response.raise_for_status()
                                 raise
                     sent_retry_count = attempt
-                    response = await client.post(
+                    response = await provider_post(
+                        client,
                         "chat/completions",
                         headers={
                             "authorization": f"Bearer {self.api_key}",
@@ -636,12 +638,12 @@ class JustDoWorkSQLModel:
             raise ModelError("JUSTDOWORK_BASE_URL is not configured.")
         tools, tool_choice = _forced_schema_tools(schema_name, schema)
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=self.timeout,
+            async with provider_client(
+                "justdowork", base_url=self.base_url, timeout=self.timeout,
                 transport=self.transport,
             ) as client:
-                response = await client.post(
+                response = await provider_post(
+                    client,
                     "messages",
                     headers={
                         "x-api-key": self.api_key,
@@ -689,12 +691,12 @@ class JustDoWorkSQLModel:
         if not self.base_url:
             raise ModelError("JUSTDOWORK_BASE_URL is not configured.")
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=self.timeout,
+            async with provider_client(
+                "justdowork", base_url=self.base_url, timeout=self.timeout,
                 transport=self.transport,
             ) as client:
-                response = await client.post(
+                response = await provider_post(
+                    client,
                     "messages",
                     headers={
                         "x-api-key": self.api_key,
@@ -837,12 +839,12 @@ class CodeCraftSQLModel:
             ),
         }
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=self.timeout,
+            async with provider_client(
+                "codecraft", base_url=self.base_url, timeout=self.timeout,
                 transport=self.transport,
             ) as client:
-                response = await client.post(
+                response = await provider_post(
+                    client,
                     "chat/completions",
                     headers={
                         "authorization": f"Bearer {self.api_key}",
@@ -922,10 +924,12 @@ class OpenRouterSQLModel(CodeCraftSQLModel):
             )
         started = perf_counter()
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url, timeout=self.timeout, transport=self.transport,
+            async with provider_client(
+                "openrouter", base_url=self.base_url, timeout=self.timeout,
+                transport=self.transport,
             ) as client:
-                response = await client.post(
+                response = await provider_post(
+                    client,
                     "chat/completions",
                     headers={
                         "authorization": f"Bearer {self.api_key}",
@@ -1044,12 +1048,12 @@ class AgentRouterClaudeModel:
             content, usage = await self._generate_with_claude_code_detailed(model, prompt)
             return content, round((perf_counter() - started) * 1_000), usage
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=self.timeout,
+            async with provider_client(
+                "agentrouter", base_url=self.base_url, timeout=self.timeout,
                 transport=self.transport,
             ) as client:
-                response = await client.post(
+                response = await provider_post(
+                    client,
                     "/v1/messages?beta=true",
                     headers={
                         "x-api-key": self.api_key,
@@ -1193,12 +1197,12 @@ class AgentRouterClaudeModel:
             raise ModelError("AGENTROUTER_API_KEY is not configured.")
         tools, tool_choice = _forced_schema_tools(schema_name, schema)
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=self.timeout,
+            async with provider_client(
+                "agentrouter", base_url=self.base_url, timeout=self.timeout,
                 transport=self.transport,
             ) as client:
-                response = await client.post(
+                response = await provider_post(
+                    client,
                     "/v1/messages?beta=true",
                     headers={
                         "x-api-key": self.api_key,
@@ -1239,12 +1243,12 @@ class AgentRouterClaudeModel:
         if self.transport is None and self.base_url == "https://agentrouter.org":
             return await self._generate_with_claude_code_detailed(model, prompt)
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=self.timeout,
+            async with provider_client(
+                "agentrouter", base_url=self.base_url, timeout=self.timeout,
                 transport=self.transport,
             ) as client:
-                response = await client.post(
+                response = await provider_post(
+                    client,
                     "/v1/messages?beta=true",
                     headers={
                         "x-api-key": self.api_key,
@@ -1410,14 +1414,17 @@ class AgentRouterCodexModel:
         max_tokens: int | None = None,
     ) -> tuple[str, TokenUsage]:
         failures: list[str] = []
-        async with httpx.AsyncClient(
-            base_url=self.base_url,
-            timeout=self.timeout,
+        async with provider_client(
+            "agentrouter", base_url=self.base_url, timeout=self.timeout,
             transport=self.transport,
         ) as client:
-            for path in self._HTTP_PATHS:
+            for attempt, path in enumerate(self._HTTP_PATHS):
+                budget = active_request_budget()
+                if attempt and budget is not None:
+                    await budget.reserve("model")
                 try:
-                    response = await client.post(
+                    response = await provider_post(
+                        client,
                         path,
                         headers={
                             "authorization": f"Bearer {self.api_key}",
@@ -1638,10 +1645,12 @@ class TrueSotaSQLModel(AgentRouterCodexModel):
         max_tokens: int | None = None,
     ) -> tuple[str, TokenUsage]:
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url, timeout=self.timeout, transport=self.transport,
+            async with provider_client(
+                "true_sota", base_url=self.base_url, timeout=self.timeout,
+                transport=self.transport,
             ) as client:
-                response = await client.post(
+                response = await provider_post(
+                    client,
                     "/v1/responses",
                     headers={"authorization": f"Bearer {self.api_key}"},
                     json=_gpt_payload(

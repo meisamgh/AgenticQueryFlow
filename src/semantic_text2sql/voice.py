@@ -13,7 +13,8 @@ import httpx
 from pydantic import BaseModel, Field
 
 from semantic_text2sql.models import TokenUsage
-from semantic_text2sql.runtime import RequestBudget, RequestBudgetExceeded
+from semantic_text2sql.resources import provider_client, provider_post
+from semantic_text2sql.runtime import RequestBudget, RequestBudgetExceeded, use_request_budget
 
 MAX_AUDIO_SECONDS = 60
 MAX_AUDIO_BYTES = 2 * 1024 * 1024
@@ -137,17 +138,19 @@ class QwenVoiceTranscriber:
             "stream": False,
         }
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url + "/", timeout=self.timeout, transport=self.transport
-            ) as client:
-                response = await budget.wait(
-                    client.post(
-                        "chat/completions",
-                        headers={"Authorization": f"Bearer {self.api_key}"},
-                        json=payload,
-                    ),
-                    kind="model",
-                )
+            with use_request_budget(budget):
+                async with provider_client(
+                    "qwen_voice", base_url=self.base_url + "/", timeout=self.timeout,
+                    transport=self.transport,
+                ) as client:
+                    response = await budget.wait(
+                        provider_post(
+                            client, "chat/completions",
+                            headers={"Authorization": f"Bearer {self.api_key}"},
+                            json=payload,
+                        ),
+                        kind="model",
+                    )
             response.raise_for_status()
             body = response.json()
             message = body["choices"][0]["message"]
@@ -230,20 +233,20 @@ class GroqVoiceTranscriber:
         started = perf_counter()
         budget = RequestBudget(self.timeout, max_model_calls=1, max_database_calls=0)
         try:
-            async with httpx.AsyncClient(
-                base_url="https://api.groq.com/openai/v1/",
-                timeout=self.timeout,
-                transport=self.transport,
-            ) as client:
-                response = await budget.wait(
-                    client.post(
-                        "audio/transcriptions",
-                        headers={"Authorization": f"Bearer {self.api_key}"},
-                        data={"model": self.model, "response_format": "json"},
-                        files={"file": ("question.wav", audio, "audio/wav")},
-                    ),
-                    kind="model",
-                )
+            with use_request_budget(budget):
+                async with provider_client(
+                    "groq", base_url="https://api.groq.com/openai/v1/",
+                    timeout=self.timeout, transport=self.transport,
+                ) as client:
+                    response = await budget.wait(
+                        provider_post(
+                            client, "audio/transcriptions",
+                            headers={"Authorization": f"Bearer {self.api_key}"},
+                            data={"model": self.model, "response_format": "json"},
+                            files={"file": ("question.wav", audio, "audio/wav")},
+                        ),
+                        kind="model",
+                    )
             response.raise_for_status()
             text = response.json()["text"]
             if not isinstance(text, str):

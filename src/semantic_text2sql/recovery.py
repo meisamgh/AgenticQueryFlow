@@ -4,20 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import calendar
-import inspect
-import json
 import os
 import re
 from collections.abc import Callable
 from time import monotonic, perf_counter
-from typing import Any, Literal, TypedDict
+from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from sqlglot import exp, parse_one
 from sqlglot.errors import SqlglotError
 
+from semantic_text2sql.crew_evidence import (
+    CrewRecoveryDecision,
+    RecoveryEvidencePacket,
+    SpecialistEvidence,
+    SpecialistTool,
+    active_evidence_reviewer,
+    active_recovery_decision,
+    active_specialist_tool,
+    build_review_packet,
+)
 from semantic_text2sql.database import DatabaseRegistry
-from semantic_text2sql.llm import ModelError
+from semantic_text2sql.dialects import DatabaseDialect
+from semantic_text2sql.glossary import BusinessGlossary
 from semantic_text2sql.models import (
     ApprovedMetricDefinition,
     CallLedgerEntry,
@@ -28,16 +37,45 @@ from semantic_text2sql.models import (
     RecoveryUsage,
     SchemaInfo,
     SemanticContract,
+    SemanticFinding,
     TokenUsage,
 )
 from semantic_text2sql.ontology import OntologyAdapter, configured_local_ontology
 from semantic_text2sql.postgres import PostgresRegistry
+from semantic_text2sql.resources import run_diagnostic
 from semantic_text2sql.runtime import RequestBudget, RequestBudgetExceeded
 from semantic_text2sql.semantic_catalog import schema_fingerprint
 from semantic_text2sql.validator import validate_sql, validate_sql_semantics
 
 MAX_RECOVERY_TOOL_CALLS = 3
-MAX_RECOVERY_MODEL_CALLS = 4
+
+
+async def review_unresolved_recovery(
+    *, question: str, candidate: str, dialect: DatabaseDialect,
+    columns: dict[str, set[str]], context: dict[str, Any],
+    contract: dict[str, Any], findings: list[SemanticFinding],
+    stage: str, diagnostics: list[dict[str, Any]] | None = None,
+    timeout: float | None = None,
+    specialist_tool: SpecialistTool | None = None,
+) -> tuple[list[str], list[CallLedgerEntry]]:
+    """Single advisory handoff; callers retain the existing recovery decision policy."""
+    reviewer = active_evidence_reviewer.get()
+    if reviewer is None or (timeout is not None and timeout <= 0):
+        return [], []
+    packet = build_review_packet(
+        question=question, candidate=candidate, dialect=dialect, columns=columns,
+        context=context, contract=contract, findings=findings, stage=stage,
+        diagnostics=diagnostics,
+    )
+    if packet is None:
+        return [], []
+    token = active_specialist_tool.set(specialist_tool)
+    try:
+        return await asyncio.wait_for(reviewer(packet), timeout=timeout)
+    except TimeoutError:
+        return [], []
+    finally:
+        active_specialist_tool.reset(token)
 
 
 class RecoveryState(TypedDict):
@@ -54,6 +92,384 @@ class RecoveryState(TypedDict):
     evidence: list[str]
     tool_calls: list[dict[str, str]]
     requires_human_review: bool
+
+
+def _verified_alias_candidate(
+    candidate: str, dialect: DatabaseDialect, question: str, glossary: BusinessGlossary | None,
+    table: str, column: str, value: str,
+) -> tuple[str, str] | None:
+    if not glossary or not value or len(value) > 160:
+        return None
+    if not re.search(rf"(?<!\w){re.escape(value)}(?!\w)", question, re.I):
+        return None
+    options = {canonical for term in glossary.terms if f"{table}.{column}" in term.columns
+               for alias, canonical in term.value_aliases.items() if alias == value}
+    if len(options) != 1:
+        return None
+    replacement = next(iter(options))
+    if replacement == value or len(replacement) > 160:
+        return None
+    try:
+        tree = parse_one(candidate, read=dialect)
+    except SqlglotError:
+        return None
+    if (not isinstance(tree, exp.Select)
+            or any(tree.find(kind) for kind in (exp.Join, exp.CTE, exp.Subquery))):
+        return None
+    tables = list(tree.find_all(exp.Table))
+    where = tree.args.get("where")
+    if (len(tables) != 1 or tables[0].name != table or tables[0].db or tables[0].catalog
+            or not isinstance(where, exp.Where)):
+        return None
+    matches = [
+        predicate.right for predicate in _split_and(where.this)
+        if isinstance(predicate, exp.EQ) and isinstance(predicate.left, exp.Column)
+        and predicate.left.name == column
+        and predicate.left.table in {"", tables[0].alias_or_name}
+        and isinstance(predicate.right, exp.Literal) and predicate.right.is_string
+        and predicate.right.this == value
+    ]
+    if len(matches) != 1:
+        return None
+    matches[0].replace(exp.Literal.string(replacement))
+    return replacement, tree.sql(dialect=dialect)
+
+
+def _specialist_failure_scope(
+    columns: dict[str, set[str]], allowed_tables: list[str],
+) -> dict[str, set[str]]:
+    allowed = {table.casefold() for table in allowed_tables}
+    return {table: fields for table, fields in columns.items() if table.casefold() in allowed}
+
+
+def _scoped_recovery_contract(
+    contract: SemanticContract | None, scope: dict[str, set[str]], dialect: DatabaseDialect,
+) -> dict[str, Any]:
+    if contract is None:
+        return {}
+
+    def authorized(field: str, default_table: str = "") -> bool:
+        parts = field.casefold().split(".")
+        if len(parts) == 2:
+            return parts[1] in scope.get(parts[0], set())
+        if len(parts) != 1:
+            return False
+        if default_table:
+            return parts[0] in scope.get(default_table.casefold(), set())
+        return sum(parts[0] in columns for columns in scope.values()) == 1
+
+    def safe_metric(metric: ApprovedMetricDefinition) -> bool:
+        try:
+            root = parse_one(metric.formula, read=dialect)
+        except SqlglotError:
+            return False
+        return (
+            root is not None and not root.find(exp.Table)
+            and metric.source_relation.casefold() in scope
+            and all(authorized(col.sql(), metric.source_relation)
+                    for col in root.find_all(exp.Column))
+            and all(authorized(field, metric.source_relation) for field in metric.required_fields)
+            and all(authorized(item.operand, metric.source_relation)
+                    for item in metric.mandatory_filters)
+        )
+
+    relationships = [
+        edge for edge in (contract.kpi_grounding.required_relationships
+                          if contract.kpi_grounding else [])
+        if edge.get("provenance") == "approved_catalog"
+        and all(
+            edge.get(key) and all(authorized(col, str(edge.get(table, ""))) for col in edge[key])
+            for key, table in (("child_columns", "child_table"), ("parent_columns", "parent_table"))
+        )
+    ]
+    return {
+        "aggregation": contract.aggregation,
+        "requires_grouping": contract.requires_grouping,
+        "requires_distinct": contract.requires_distinct,
+        "requires_ordering": contract.requires_ordering,
+        "limit": contract.limit,
+        "required_output_aliases": contract.required_output_aliases,
+        "required_relationships": relationships,
+        **{key: [field for field in getattr(contract, key) if authorized(field)]
+           for key in ("required_columns", "input_grain", "output_grain", "grain")},
+        **{key: [item.model_dump(mode="json") for item in getattr(contract, key)
+                 if authorized(item.operand)]
+           for key in ("filters", "mandatory_metric_filters", "temporal_boundaries")},
+        "approved_metrics": [
+            item.model_dump(mode="json", exclude={"catalog_identity"})
+            for item in contract.approved_metrics if safe_metric(item)
+        ],
+    }
+
+
+def _approved_aggregate_repair(
+    sql: str, schema: SchemaInfo, contract: SemanticContract,
+    columns: dict[str, set[str]], claim: RecoveryClaim,
+) -> str | None:
+    """Prove a single direct aggregate substitution; do not infer missing semantics."""
+    metrics = contract.approved_metrics
+    if len(metrics) != 1 or claim.claim_type != "METRIC_DEFINITION":
+        return None
+    metric = metrics[0]
+    if (metric.id, metric.source_relation, metric.formula) != (
+        claim.metric_id, claim.table, claim.value,
+    ):
+        return None
+    if not validate_sql(sql, schema, dialect=schema.dialect, allowed_tables=set(columns),
+                        allowed_columns=columns).valid:
+        return None
+    try:
+        tree = parse_one(sql, read=schema.dialect)
+        formula = parse_one(metric.formula, read=schema.dialect)
+    except SqlglotError:
+        return None
+    if not isinstance(tree, exp.Select) or len(tree.expressions) != 1:
+        return None
+    if any(tree.args.get(key) for key in ("joins", "group", "having", "with_", "qualify")):
+        return None
+    tables = list(tree.find_all(exp.Table))
+    if (len(tables) != 1 or tables[0].name.casefold() != metric.source_relation.casefold()
+            or any(tree.find(kind) for kind in (exp.Subquery, exp.Window, exp.SetOperation))):
+        return None
+    projection = tree.expressions[0].unalias()
+    if not isinstance(projection, (exp.Sum, exp.Avg, exp.Min, exp.Max)) or not isinstance(
+        formula, (exp.Sum, exp.Avg, exp.Min, exp.Max),
+    ):
+        return None
+    if not isinstance(projection.this, exp.Column) or not isinstance(formula.this, exp.Column):
+        return None
+    if formula.this.db or formula.this.catalog or (
+        formula.this.table
+        and formula.this.table.casefold() != metric.source_relation.casefold()
+    ):
+        return None
+    if not any(item.status == "FAIL" and item.code == "APPROVED_METRIC_INPUT_MISMATCH"
+               for item in validate_sql_semantics(sql, contract, dialect=schema.dialect)):
+        return None
+    formula.set("this", exp.Column(
+        this=formula.this.this.copy(), table=exp.to_identifier(tables[0].alias_or_name),
+    ))
+    projection.replace(formula)
+    replacement = tree.sql(dialect=schema.dialect)
+    if not validate_sql(replacement, schema, dialect=schema.dialect, allowed_tables=set(columns),
+                        allowed_columns=columns).valid:
+        return None
+    findings = validate_sql_semantics(replacement, contract, dialect=schema.dialect)
+    if (any(item.status != "PASS" for item in findings)
+            or not any(item.code == "APPROVED_METRIC_INPUT_MATCH" for item in findings)):
+        return None
+    return replacement
+
+
+def _approved_filter_repair(
+    sql: str, schema: SchemaInfo, contract: SemanticContract,
+    columns: dict[str, set[str]], claim: RecoveryClaim,
+) -> str | None:
+    """Append one missing, explicitly mandatory catalog equality; replace nothing."""
+    if claim.claim_type != "METRIC_DEFINITION" or contract.ambiguities:
+        return None
+    metrics = [item for item in contract.approved_metrics
+               if (item.id, item.source_relation, item.formula) ==
+               (claim.metric_id, claim.table, claim.value)]
+    if len(metrics) != 1 or len(metrics[0].mandatory_filters) != 1:
+        return None
+    metric = metrics[0]
+    required = metric.mandatory_filters[0]
+    if (required not in contract.mandatory_metric_filters or required.operator != "="
+            or type(required.value) not in {str, int}):
+        return None
+    parts = required.operand.split(".")
+    if len(parts) != 2 or parts[0] != metric.source_relation:
+        return None
+    dialect = schema.dialect
+
+    def safe(candidate: str) -> bool:
+        return validate_sql(candidate, schema, dialect=dialect, allowed_tables=set(columns),
+                            allowed_columns=columns).valid
+
+    if not safe(sql):
+        return None
+    tree = parse_one(sql, read=dialect)
+    if not isinstance(tree, exp.Select) or any(
+        tree.find(kind) for kind in (exp.Join, exp.Subquery, exp.CTE, exp.Window)
+    ):
+        return None
+    sources = list(tree.find_all(exp.Table))
+    if len(sources) != 1 or sources[0].name != metric.source_relation:
+        return None
+    failures = [item for item in validate_sql_semantics(sql, contract, dialect=dialect)
+                if item.status != "PASS"]
+    if (not failures or any(item.code != "REQUIRED_FILTER_VALUE_MISSING"
+                            or item.status != "FAIL" for item in failures)):
+        return None
+    where = tree.args.get("where")
+    if where and any(col.name.casefold() == parts[1].casefold()
+                     for col in where.find_all(exp.Column)):
+        return None
+    predicate = exp.EQ(
+        this=exp.column(parts[1], table=sources[0].alias_or_name),
+        expression=exp.convert(required.value),
+    )
+    replacement = tree.where(predicate, append=True, copy=False).sql(dialect=dialect)
+    if not safe(replacement) or any(
+        item.status != "PASS" for item in validate_sql_semantics(
+            replacement, contract, dialect=dialect,
+        )
+    ):
+        return None
+    return replacement
+
+
+def _approved_join_repair(
+    sql: str, schema: SchemaInfo, contract: SemanticContract,
+    columns: dict[str, set[str]], claim: RecoveryClaim,
+) -> str | None:
+    grounding = contract.kpi_grounding
+    if claim.claim_type != "JOIN_EFFECT" or grounding is None:
+        return None
+    if (grounding.join_status != "CONNECTED" or len(grounding.required_relationships) != 1
+            or contract.ambiguities):
+        return None
+    edge = grounding.required_relationships[0]
+    child, parent = edge.get("child_table"), edge.get("parent_table")
+    keys, parent_keys = edge.get("child_columns"), edge.get("parent_columns")
+    if (edge.get("provenance") != "approved_catalog"
+            or edge.get("cardinality") != "many_to_one" or keys != [claim.column]
+            or child != claim.table or not isinstance(parent_keys, list)
+            or len(parent_keys) != 1 or claim.value != f"{parent}.{parent_keys[0]}"):
+        return None
+    parent_table = next((item for item in schema.tables if item.name == parent), None)
+    if (parent_table is None
+            or [c.name for c in parent_table.columns if c.primary_key] != parent_keys):
+        return None
+    dialect = schema.dialect
+    def safe(candidate: str) -> bool:
+        return validate_sql(candidate, schema, dialect=dialect, allowed_tables=set(columns),
+                            allowed_columns=columns).valid
+
+    if not safe(sql):
+        return None
+    tree = parse_one(sql, read=dialect)
+    if not isinstance(tree, exp.Select) or any(
+        tree.find(kind) for kind in (exp.Subquery, exp.CTE, exp.Window, exp.SetOperation)
+    ):
+        return None
+    source = tree.args.get("from_")
+    left = source.this if isinstance(source, exp.From) else None
+    joins = tree.args.get("joins") or []
+    if not isinstance(left, exp.Table) or left.name != child or len(joins) != 1:
+        return None
+    join = joins[0]
+    right, predicate = join.this, join.args.get("on")
+    if (not isinstance(right, exp.Table) or right.name != parent
+            or left.alias_or_name == right.alias_or_name or join.side not in {"", "LEFT"}
+            or join.kind not in {"", "INNER", "OUTER"} or not isinstance(predicate, exp.EQ)
+            or not isinstance(predicate.left, exp.Column)
+            or not isinstance(predicate.right, exp.Column)
+            or {predicate.left.table, predicate.right.table}
+            != {left.alias_or_name, right.alias_or_name}):
+        return None
+    if not any(item.code == "KPI_JOIN_KEYS_INCOMPLETE" and item.status == "FAIL"
+               for item in validate_sql_semantics(sql, contract, dialect=dialect)):
+        return None
+    join.set("on", exp.EQ(
+        this=exp.column(str(claim.column), table=left.alias_or_name),
+        expression=exp.column(parent_keys[0], table=right.alias_or_name),
+    ))
+    replacement = tree.sql(dialect=dialect)
+    if not safe(replacement) or any(
+        item.status != "PASS" for item in validate_sql_semantics(replacement, contract,
+                                                                dialect=dialect)
+    ):
+        return None
+    return replacement
+
+
+def _verified_specialist_fact(
+    claim: RecoveryClaim, observation: SpecialistEvidence,
+) -> str | None:
+    """Render only the fact actually established, never model-authored causality."""
+    data = observation.finding
+    table, column = claim.table, claim.column
+    if (claim.claim_type == "SCHEMA_FACT" and observation.tool == "column_metadata"
+            and (table, column, claim.value) ==
+            (observation.table, observation.column, data.get("type"))):
+        return f"The authorized column {table}.{column} has type {claim.value}."
+    if claim.claim_type == "METRIC_DEFINITION" and observation.tool == "definitions":
+        for metric in data.get("approved_metrics", []):
+            if (claim.metric_id, table, claim.value) == (
+                metric["id"], metric["source_relation"], metric["formula"],
+            ):
+                return f"The approved formula for {claim.metric_id} is {claim.value}."
+    if claim.claim_type == "JOIN_EFFECT" and observation.tool == "relationships":
+        for edge in data.get("relationships", []):
+            source = edge["source"].removeprefix("table:")
+            target = edge["target"].removeprefix("table:")
+            child = edge["facts"].get("child_columns", [])
+            parent = edge["facts"].get("parent_columns", [])
+            if (edge.get("authoritative") and child == [column] and len(parent) == 1
+                    and table == source and claim.value == f"{target}.{parent[0]}"):
+                return (
+                    f"The approved relationship links {source}.{column} to {claim.value}. "
+                    "This does not establish the effect of the executed join on row counts."
+                )
+    if claim.claim_type == "JOIN_EFFECT" and observation.tool == "join_grain":
+        if (table, column) != (observation.table, observation.column):
+            return None
+        if claim.value == "ROW_MULTIPLICATION" and data["joined_rows"] > data["retained_keys"]:
+            return (
+                f"The join produced {data['joined_rows']} rows for "
+                f"{data['retained_keys']} distinct {table}.{column} keys. "
+                "This establishes row multiplication, not aggregate inflation."
+            )
+        if claim.value == "LEFT_ROWS_DROPPED" and data["before_rows"] > data["retained_keys"]:
+            return (
+                f"The join excluded {data['before_rows'] - data['retained_keys']} "
+                f"filtered {table} records."
+            )
+        if claim.value == "LEFT_ROWS_UNMATCHED" and data.get("unmatched_rows", 0) > 0:
+            return f"The left join emitted {data['unmatched_rows']} rows with no right match."
+    if (claim.claim_type == "NULL_CAUSE" and observation.tool == "join_grain"
+            and claim.value == "UNMATCHED_RIGHT_KEY"
+            and (table, column) == (data.get("right_table"), data.get("right_key"))
+            and data.get("unmatched_rows", 0) > 0):
+        return (
+            f"The left join introduced NULLs in {table}.{column} for "
+            f"{data['unmatched_rows']} unmatched output rows. "
+            "This does not prove that any final calculation became NULL."
+        )
+    if claim.claim_type == "NULL_CAUSE" and observation.tool == "aggregate_inputs":
+        if (table, column, claim.value) == (
+            observation.table, observation.column, "EMPTY_INPUT",
+        ) and data.get("input_rows") == 0:
+            return "The query's filters left no input rows for the aggregate."
+        if (table, column, claim.value) == (
+            observation.table, observation.column, "ALL_INPUTS_NULL",
+        ) and data.get("input_rows", 0) > 0 and data.get("non_null_inputs") == 0:
+            return f"Every input to the aggregate was NULL in {table}.{column}."
+    if (claim.claim_type == "NULL_CAUSE" and observation.tool == "division_inputs"
+            and (table, column, claim.value) ==
+            (observation.table, observation.column, "ZERO_DENOMINATOR")
+            and data.get("input_rows", 0) > 0 and data.get("denominator") == 0):
+        return "The filtered denominator was zero, so NULLIF made the ratio NULL."
+    if (table, column) != (observation.table, observation.column):
+        return None
+    aggregate = data.get("aggregate")
+    if not isinstance(aggregate, list) or len(aggregate) != 1:
+        return None
+    count = aggregate[0]
+    if type(count) is not int or count < 0:
+        return None
+    if (claim.claim_type == "NULL_CAUSE" and observation.tool == "nulls"
+            and count > 0 and claim.value == str(count)):
+        return (
+            f"The bounded probe counted {count} NULL values in {table}.{column}. "
+            "This does not establish why the query result was NULL."
+        )
+    if (claim.claim_type == "FILTER_MISMATCH" and observation.tool == "selectivity"
+            and count == 0 and claim.value == data.get("value")):
+        return f"No rows in {table} match {column} = {claim.value!r} in the exact probe."
+    return None
 
 
 class RecoveryTools:
@@ -182,13 +598,17 @@ class RecoveryTools:
         ]
         return result
 
-    def query_database(self, sql: str, *, allowed_tables: list[str]) -> dict[str, Any]:
+    def query_database(
+        self, sql: str, *, allowed_tables: list[str],
+        allowed_columns: dict[str, set[str]] | None = None, parameters: tuple[Any, ...] = (),
+    ) -> dict[str, Any]:
         """Execute one SQLGlot-checked, allowlisted, bounded read-only SELECT probe."""
         validation = validate_sql(
             sql,
             self.schema,
             dialect=self.schema.dialect,
             allowed_tables={item.casefold() for item in allowed_tables},
+            allowed_columns=allowed_columns,
         )
         if not validation.valid:
             raise ValueError(f"{validation.code}: {validation.message}")
@@ -198,14 +618,52 @@ class RecoveryTools:
             self.budget_exhausted = True
             raise TimeoutError("The recovery database budget is exhausted.")
         self._claim_database_probe()
-        executed_sql = tree.sql(dialect=self.schema.dialect)
+        executed_sql = sql if parameters else tree.sql(dialect=self.schema.dialect)
         columns, rows, truncated = self.database.execute(
             self.db_id,
             executed_sql,
             max_rows=self.max_rows,
             timeout_seconds=min(2.0, remaining),
+            **({"parameters": parameters} if parameters else {}),
         )
         return {"sql": executed_sql, "columns": columns, "rows": rows, "truncated": truncated}
+
+    def specialist_probe(
+        self, table: str, column: str, template: str, value: str = "",
+    ) -> dict[str, Any]:
+        """Only fixed templates, using a single already-authorized physical column."""
+        dialect = self.schema.dialect
+        if dialect not in {"sqlite", "postgres"}:
+            raise ValueError("Specialist probes currently support SQLite and PostgreSQL.")
+        name = exp.to_identifier(column, quoted=True).sql(dialect=dialect)
+        relation = exp.to_identifier(table, quoted=True).sql(dialect=dialect)
+        parameters: tuple[Any, ...] = ()
+        if template in {"exists", "selectivity"}:
+            # Validate the SQLGlot placeholder representation, then use the
+            # driver's bound-parameter style at the executor boundary.
+            placeholder = "%s" if dialect == "postgres" else "?"
+            projection = name if template == "exists" else "COUNT(*)"
+            query = (
+                f"SELECT {projection} FROM {relation} WHERE CAST({name} AS TEXT) = {placeholder}"
+            )
+            if template == "exists":
+                query += " LIMIT 1"
+            parameters = (value,)
+        elif template == "nulls":
+            query = f"SELECT COUNT(*) FROM {relation} WHERE {name} IS NULL"
+        elif template == "range":
+            query = f"SELECT MIN({name}), MAX({name}) FROM {relation}"
+        elif template == "available":
+            query = f"SELECT {name} FROM {relation} WHERE {name} IS NOT NULL LIMIT 1"
+        else:
+            raise ValueError("Unknown diagnostic template.")
+        result = self.query_database(
+            query, allowed_tables=[table], allowed_columns={table: {column}}, parameters=parameters,
+        )
+        rows = result["rows"]
+        if template in {"exists", "available"}:
+            return {"exists": bool(rows)}
+        return {"aggregate": rows[0] if rows else []}
 
     def inspect_values(
         self,
@@ -244,6 +702,277 @@ class RecoveryTools:
             "exact_match": bool(result["rows"]) if normalized_mode == "EXACT" else None,
             **result,
         }
+
+    def scoped_specialist(
+        self, *, question: str, candidate: str, columns: dict[str, set[str]],
+        glossary: BusinessGlossary | None, findings: list[SpecialistEvidence],
+    ) -> SpecialistTool:
+        """Bind tools to a request's verified scope; no model-supplied SQL or datasource."""
+        scope = {
+            table.name: {col.name for col in table.columns
+                         if col.name.casefold() in columns[table.name.casefold()]}
+            for table in self.schema.tables if table.name.casefold() in columns
+        }
+        calls = asyncio.Lock()
+        seen: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+        cached: dict[tuple[str, tuple[tuple[str, str], ...]], SpecialistEvidence] = {}
+
+        async def invoke(tool: str, args: dict[str, str]) -> SpecialistEvidence:
+            async with calls:
+                key = (tool, tuple(sorted(args.items())))
+                if key in cached:
+                    return cached[key]
+                if key in seen or len(seen) >= 3 or self.remaining_seconds() <= 0:
+                    raise ValueError("Specialist evidence limit reached or request repeated.")
+                seen.add(key)
+                observation = await run_diagnostic(run, tool, args)
+                cached[key] = observation
+                return observation
+
+        def run(tool: str, args: dict[str, str]) -> SpecialistEvidence:
+            finding: dict[str, Any]
+            table, column = args.get("table", ""), args.get("column", "")
+            if tool in {"definitions", "relationships"}:
+                result = self.query_ontology(
+                    question if tool == "definitions" else "relationship",
+                    allowed_tables=list(scope),
+                )
+                if tool == "definitions":
+                    approved = [
+                        {"id": metric["id"], "formula": metric["formula"],
+                         "catalog_version": result.get("catalog_version"),
+                         "source_relation": metric["source_relation"]}
+                        for metric in result.get("metrics", [])
+                        if metric.get("required_fields")
+                        and all(
+                            field.rsplit(".", 1)[-1] in scope.get(
+                                field.rsplit(".", 1)[0] if "." in field
+                                else metric["source_relation"], set(),
+                            )
+                            for field in metric["required_fields"]
+                        )
+                    ]
+                    # Do not expose a free-form formula from a partially authorized relation.
+                    complete = {
+                        item.name for item in self.schema.tables
+                        if {col.name for col in item.columns} <= scope.get(item.name, set())
+                    }
+                    terms = [
+                        {"term": item.term, "definition": item.definition[:500]}
+                        for item in (glossary.terms if glossary else [])
+                        if item.columns and all(
+                            field.rsplit(".", 1)[0] in complete
+                            for field in item.columns
+                        ) and re.search(rf"(?<!\w){re.escape(item.term)}(?!\w)", question, re.I)
+                    ][:4]
+                    finding = {"approved_metrics": approved,
+                               "glossary_terms": terms}
+                else:
+                    finding = {"relationships": [
+                        edge for edge in result.get("relationship_definitions", [])
+                        if edge.get("authoritative")
+                        and edge["facts"].get("child_columns")
+                        and edge["facts"].get("parent_columns")
+                        and set(edge["facts"]["child_columns"]) <= scope.get(
+                            edge["source"].removeprefix("table:"), set())
+                        and set(edge["facts"]["parent_columns"]) <= scope.get(
+                            edge["target"].removeprefix("table:"), set())
+                    ]}
+                finding["snapshot_id"] = result.get("snapshot_id")
+                finding["schema_fingerprint"] = result.get("schema_fingerprint")
+                observation = SpecialistEvidence(
+                    specialist="Business Analyst" if tool == "definitions" else "Schema Expert",
+                    tool=tool, datasource=self.db_id, source="scoped semantic catalog",
+                    finding=finding,
+                )
+                findings.append(observation)
+                return observation
+            if column not in scope.get(table, set()):
+                raise ValueError("Column is outside the verified specialist scope.")
+            if tool == "column_metadata":
+                metadata = self.inspect_schema_rich([table], {table: [column]})
+                finding = {"type": metadata["tables"][table]["columns"][column]["type"]}
+            elif tool == "join_grain":
+                finding = self._join_grain(candidate, table, column, scope)
+            elif tool in {"aggregate_inputs", "division_inputs"}:
+                if not validate_sql(
+                    candidate, self.schema, dialect=self.schema.dialect,
+                    allowed_tables=set(scope), allowed_columns=scope,
+                ).valid:
+                    raise ValueError("The original aggregate is outside the authorized scope.")
+                tree = parse_one(candidate, read=self.schema.dialect)
+                tables = list(tree.find_all(exp.Table))
+                if (not isinstance(tree, exp.Select) or len(tables) != 1
+                        or tables[0].name != table or len(tree.expressions) != 1
+                        or any(tree.args.get(key) for key in
+                               ("joins", "group", "having", "with_", "offset", "qualify"))
+                        or tree.find(exp.Subquery)):
+                    raise ValueError("This diagnostic requires a direct scalar aggregate.")
+                aggregate = tree.expressions[0].unalias()
+                if tool == "division_inputs":
+                    denominator = aggregate.expression
+                    if (not isinstance(aggregate, exp.Div)
+                            or not isinstance(denominator, exp.Nullif)
+                            or not isinstance(denominator.expression, exp.Literal)
+                            or denominator.expression.is_string
+                            or denominator.expression.this != "0"
+                            or not isinstance(denominator.this, exp.Sum)):
+                        raise ValueError("Expected a ratio guarded by NULLIF(aggregate, 0).")
+                    aggregate = denominator.this
+                if (not isinstance(aggregate, (exp.Sum, exp.Avg, exp.Min, exp.Max))
+                        or not isinstance(aggregate.this, exp.Column)
+                        or aggregate.this.name != column):
+                    raise ValueError("The column is not the scalar aggregate input.")
+                tree.set("expressions", [
+                    exp.Count(this=exp.Star()),
+                    aggregate.copy() if tool == "division_inputs"
+                    else exp.Count(this=aggregate.this.copy()),
+                ])
+                tree.set("order", None)
+                tree.set("limit", None)
+                result = self.query_database(
+                    tree.sql(dialect=self.schema.dialect), allowed_tables=list(scope),
+                    allowed_columns=scope,
+                )
+                rows = result["rows"]
+                if (result["truncated"] or len(rows) != 1 or len(rows[0]) != 2
+                        or type(rows[0][0]) is not int
+                        or (tool == "aggregate_inputs" and type(rows[0][1]) is not int)):
+                    raise ValueError("Aggregate input counts were unavailable.")
+                finding = {
+                    "input_rows": rows[0][0],
+                    ("denominator" if tool == "division_inputs" else "non_null_inputs"): rows[0][1],
+                }
+            elif tool == "resolve_filter_value":
+                value = args.get("value", "")
+                mapped = _verified_alias_candidate(candidate, self.schema.dialect, question,
+                                                   glossary, table, column, value)
+                if mapped is None:
+                    raise ValueError("No unambiguous scoped mapping matches the original filter.")
+                replacement, revised_sql = mapped
+                original_exists = self.specialist_probe(table, column, "exists", value)["exists"]
+                exists = (
+                    not original_exists
+                    and self.specialist_probe(table, column, "exists", replacement)["exists"]
+                )
+                finding = {
+                    "canonical_value_exists": exists, "original_value_exists": original_exists,
+                }
+                if exists and not original_exists:
+                    finding["replacement_sql"] = revised_sql
+            else:
+                value = args.get("value", "")
+                if len(value) > 160:
+                    raise ValueError("Diagnostic lookup value exceeds the permitted size.")
+                if tool == "range" and not any(
+                    item["column"] == f"{table}.{column}"
+                    for item in self.inspect_temporal_coverage([table])
+                ):
+                    raise ValueError("Temporal coverage requires a profiled temporal column.")
+                finding = self.specialist_probe(table, column, tool, value)
+                if tool in {"exists", "selectivity"}:
+                    finding = {**finding, "value": value}
+            observation = SpecialistEvidence(
+                specialist="Schema Expert" if tool == "column_metadata" else "Data Expert",
+                tool=tool, datasource=self.db_id,
+                source="authorized schema snapshot" if tool == "column_metadata"
+                else "bounded live database probe", table=table, column=column, finding=finding,
+            )
+            findings.append(observation)
+            # The revised SQL stays in the server-side policy, not the model or event store.
+            return observation.model_copy(update={"finding": {
+                key: value for key, value in finding.items() if key != "replacement_sql"
+            }})
+
+        return invoke
+
+
+    def _join_grain(
+        self, candidate: str, table: str, column: str, scope: dict[str, set[str]],
+    ) -> dict[str, Any]:
+        """Measure the effect of one join on the filtered left primary-key grain."""
+        dialect = self.schema.dialect
+        if not validate_sql(candidate, self.schema, dialect=dialect, allowed_tables=set(scope),
+                            allowed_columns=scope).valid:
+            raise ValueError("The original join is outside the authorized scope.")
+        tree = parse_one(candidate, read=dialect)
+        if not isinstance(tree, exp.Select):
+            raise ValueError("Expected one SELECT.")
+        source = tree.args.get("from_")
+        left = source.this if isinstance(source, exp.From) else None
+        joins = tree.args.get("joins") or []
+        if (not isinstance(left, exp.Table) or left.name != table or len(joins) != 1
+                or not isinstance(joins[0].this, exp.Table)
+                or left.alias_or_name == joins[0].this.alias_or_name
+                or len(list(tree.find_all(exp.Table))) != 2
+                or any(tree.args.get(key) for key in
+                       ("with_", "group", "having", "qualify", "distinct", "offset"))
+                or any(tree.find(kind) for kind in (exp.Subquery, exp.Window))
+                or joins[0].side not in {"", "LEFT"} or joins[0].kind not in {"", "INNER", "OUTER"}
+                or not isinstance(joins[0].args.get("on"), exp.EQ)):
+            raise ValueError("This diagnostic requires one simple inner or left equality join.")
+        info = next(item for item in self.schema.tables if item.name == table)
+        if [item.name for item in info.columns if item.primary_key] != [column]:
+            raise ValueError("The requested grain must be the left table's single primary key.")
+        where = tree.args.get("where")
+        if where and not all(
+            isinstance(term, (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE))
+            and isinstance(term.left, exp.Column) and term.left.table == left.alias_or_name
+            and isinstance(term.right, exp.Literal)
+            for term in _split_and(where.this)
+        ):
+            raise ValueError("Only explicitly qualified left-side filters can be preserved.")
+        key = exp.column(column, table=left.alias_or_name, quoted=True)
+        tree.set("expressions", [
+            exp.Count(this=exp.Star()),
+            exp.Count(this=exp.Distinct(expressions=[key])),
+        ])
+        tree.set("order", None)
+        tree.set("limit", None)
+
+        before = tree.copy()
+        before.set("joins", None)
+        unmatched_key: tuple[str, str] | None = None
+        if joins[0].side == "LEFT":
+            right = joins[0].this
+            right_info = next((item for item in self.schema.tables if item.name == right.name),
+                              None)
+            right_keys = [
+                item.name for item in right_info.columns if item.primary_key and (
+                    item.nullable is False
+                )
+            ] if right_info else []
+            if len(right_keys) == 1 and right_keys[0] in scope.get(right.name, set()):
+                # Count a verified non-null right key: NULL here means no match.
+                tree.select(exp.Count(this=exp.column(
+                    right_keys[0], table=right.alias_or_name, quoted=True,
+                )), append=True, copy=False)
+                before.select(exp.Literal.number(0), append=True, copy=False)
+                unmatched_key = (right.name, right_keys[0])
+        before.select(exp.Literal.number(0), append=True, copy=False)
+        tree.select(exp.Literal.number(1), append=True, copy=False)
+        # One statement gives both counts the same database snapshot.
+        statement = before.union(tree, distinct=False).sql(dialect=dialect)
+        result = self.query_database(
+            statement, allowed_tables=list(scope), allowed_columns=scope,
+        )
+        rows = result["rows"]
+        if (result["truncated"] or len(rows) != 2 or any(
+            len(row) != len(tree.expressions) or not all(type(value) is int for value in row)
+            for row in rows
+        )):
+            raise ValueError("Join counts were unavailable.")
+        phases = {row[-1]: row for row in rows}
+        if phases.keys() != {0, 1}:
+            raise ValueError("Join count phases were unavailable.")
+        counts: dict[str, Any] = {
+            "before_rows": int(phases[0][0]), "joined_rows": int(phases[1][0]),
+            "retained_keys": int(phases[1][1]),
+        }
+        if unmatched_key is not None:
+            counts["unmatched_rows"] = counts["joined_rows"] - int(phases[1][2])
+            counts["right_table"], counts["right_key"] = unmatched_key
+        return counts
 
     def inspect_profiles(self, tables: list[str]) -> list[dict[str, Any]]:
         if self.profile is None:
@@ -540,335 +1269,271 @@ class RecoveryCoordinator:
         model: str | None = None,
         budget: RequestBudget | None = None,
         progress: Callable[[str], None] | None = None,
+        specialist_columns: dict[str, set[str]] | None = None,
+        glossary: BusinessGlossary | None = None,
+        existing_context: dict[str, Any] | None = None,
+        semantic_contract: SemanticContract | None = None,
     ) -> RecoveryTrace:
-        """Run one bounded agent with two tools; fall back to deterministic recovery."""
+        """Send available evidence to CrewAI without pre-running diagnostic queries."""
 
-        async def fallback() -> RecoveryTrace:
-            if progress:
-                progress("recovery_checks")
-            return await asyncio.to_thread(
-                self.investigate,
-                question=question,
-                failed_sql=failed_sql,
-                failure_code=failure_code,
-                failure_message=failure_message,
-                allowed_tables=allowed_tables,
-                mode=mode,
-                reset_budget=False,
+        async def diagnose_and_collaborate() -> RecoveryTrace:
+            started = perf_counter()
+            category = _failure_category(mode, failure_code, failure_message)
+            trace = RecoveryTrace(
+                mode=mode,  # type: ignore[arg-type]
+                failure_code=failure_code, failure_category=category,
+                evidence=[f"Failure {failure_code}: {failure_message[:500]}"],
+                usage=RecoveryUsage(max_database_probes=self.tools.max_database_probes,
+                                    max_recovery_ms=round(self.tools.max_recovery_seconds * 1000)),
             )
+            if (category in {"provider", "safety"}
+                    or (mode == "FAILURE" and category == "sql"
+                        and failure_code not in {
+                            "DATABASE_ERROR", "APPROVED_METRIC_INPUT_MISMATCH",
+                            "KPI_JOIN_KEYS_INCOMPLETE",
+                        })
+                    or self.tools.remaining_seconds() <= 0):
+                return trace
+            if active_evidence_reviewer.get() is None:
+                # Standalone callers and deployments without a recovery reviewer.
+                if progress:
+                    progress("recovery_checks")
+                return await run_diagnostic(
+                    self.investigate, question=question, failed_sql=failed_sql,
+                    failure_code=failure_code, failure_message=failure_message,
+                    allowed_tables=allowed_tables, mode=mode, reset_budget=False,
+                )
+            scoped_columns = _specialist_failure_scope(specialist_columns or {}, allowed_tables)
+            if progress:
+                progress("recovery_reasoning")
+            observations: list[SpecialistEvidence] = []
+            specialist_tool = self.tools.scoped_specialist(
+                question=question, candidate=failed_sql, columns=scoped_columns,
+                glossary=glossary, findings=observations,
+            ) if scoped_columns else None
+            evidence_by_column = self.tools.inspect_schema_rich(
+                list(scoped_columns),
+                {table: sorted(columns) for table, columns in scoped_columns.items()},
+            )
+            # Only include relationship endpoints that are authorized in this turn.
+            relationships = [
+                edge for edge in evidence_by_column["relationships"]
+                if edge["from_column"] in scoped_columns.get(edge["from_table"], set())
+                and edge["to_column"] in scoped_columns.get(edge["to_table"], set())
+            ]
+            packet = RecoveryEvidencePacket(
+                database_id=self.tools.db_id,
+                schema_fingerprint=schema_fingerprint(self.tools.schema),
+                catalog_version=glossary.version if glossary else None,
+                failure_code=failure_code, category=trace.failure_category,
+                failure_message=failure_message[:500], diagnosis_code=trace.diagnosis_code,
+                diagnosis_summary=trace.diagnosis_summary, completed_tools=trace.tool_calls,
+                observations=trace.filter_checks,
+                authorized_columns={key: sorted(value) for key, value in scoped_columns.items()},
+                remaining_seconds=self.tools.remaining_seconds(),
+                remaining_probes=self.tools.max_database_probes - self.tools.database_probe_count,
+                remaining_model_calls=max(0, budget.max_model_calls - budget.model_calls)
+                if budget else None,
+                remaining_database_calls=max(0, budget.max_database_calls - budget.database_calls)
+                if budget else None,
+                glossary_mappings=[
+                    {"column": field, "aliases": dict(list(term.value_aliases.items())[:8])}
+                    for term in (glossary.terms if glossary else [])
+                    for field in term.columns
+                    if "." in field and field.rsplit(".", 1)[1].casefold() in
+                    scoped_columns.get(field.rsplit(".", 1)[0].casefold(), set())
+                    and term.value_aliases
+                ][:8],
+            )
+            decisions: list[CrewRecoveryDecision] = []
+            decision_token = active_recovery_decision.set(decisions)
+            try:
+                notes, ledger = await review_unresolved_recovery(
+                    question=question, candidate=failed_sql, dialect=self.tools.schema.dialect,
+                    columns=scoped_columns, context={"relationships": relationships},
+                    contract=_scoped_recovery_contract(
+                        semantic_contract, scoped_columns, self.tools.schema.dialect,
+                    ), stage="recovery",
+                    diagnostics=[packet.model_dump(), existing_context or {}],
+                    timeout=self.tools.remaining_seconds(),
+                    specialist_tool=specialist_tool,
+                    findings=[SemanticFinding(status="UNRESOLVED", code="RECOVERY_UNRESOLVED",
+                                              evidence="Existing diagnostics were inconclusive.")],
+                )
+            finally:
+                active_recovery_decision.reset(decision_token)
+            decision = decisions[0] if decisions else None
+            exact: list[dict[str, Any]] = [
+                {"evidence_id": item.evidence_id, "tool": "inspect_values", "result": {
+                    "table": item.table, "column": item.column, "value": item.finding["value"],
+                    "mode": "EXACT", "exact_match": item.finding["exists"],
+                }}
+                for item in observations if item.tool == "exists"
+            ]
+            claims = _validated_claims(
+                [claim.model_dump() for claim in decision.claims
+                 if claim.claim_type in {"VALUE_EXISTS", "VALUE_ABSENT"}] if decision else [],
+                exact, require_tool_evidence=True,
+            )
+            fact_claims: list[RecoveryClaim] = []
+            by_id = {item.evidence_id: item for item in observations}
+            for claim in decision.claims if decision else []:
+                facts = {
+                    _verified_specialist_fact(claim, by_id[identity])
+                    for identity in claim.evidence_ids if identity in by_id
+                }
+                if (set(claim.evidence_ids) <= by_id.keys()
+                        and len(facts) == 1 and None not in facts):
+                    fact_claims.append(claim.model_copy(update={"statement": next(iter(facts))}))
+            supported_claims = (
+                decision is not None and len(claims) + len(fact_claims) == len(decision.claims)
+                and all(any(
+                    item["evidence_id"] in claim.evidence_ids
+                    and item["result"]["value"] == claim.value
+                    and _exact_value_observation_matches(
+                        claim, item, claim.claim_type == "VALUE_EXISTS",
+                    ) for item in exact
+                ) for claim in claims)
+            )
+            known_ids = {item.evidence_id for item in observations}
+            valid_citations = decision is not None and set(decision.evidence_ids) <= known_ids
+            absent = next((
+                claim.model_copy(update={"statement": (
+                    f"No matching record exists for {claim.column} = {claim.value} "
+                    f"in the authorized table {claim.table}."
+                )})
+                for claim in claims if claim.claim_type == "VALUE_ABSENT"
+                and any(
+                    item["evidence_id"] in claim.evidence_ids
+                    and _verified_absent_requested_key(
+                        question, failed_sql, self.tools.schema, item["tool"], item["result"],
+                    )
+                    for item in exact
+                )
+            ), None)
+            replacements = {item.finding["replacement_sql"] for item in observations
+                            if item.tool == "resolve_filter_value"
+                            and item.finding.get("canonical_value_exists") is True
+                            and "replacement_sql" in item.finding}
+            update: dict[str, Any] = {}
+            verified_ids = {item.evidence_id for item in observations
+                            if item.tool == "resolve_filter_value"
+                            and "replacement_sql" in item.finding}
+            metric_repair = None
+            join_repair = None
+            filter_repair = None
+            if (decision is not None and decision.action == "REPAIR" and supported_claims
+                    and valid_citations and not decision.requires_human_review
+                    and self.tools.remaining_seconds() > 0 and not replacements
+                    and semantic_contract is not None and len(fact_claims) == 1
+                    and set(fact_claims[0].evidence_ids) <= set(decision.evidence_ids)):
+                metric_repair = _approved_aggregate_repair(
+                    failed_sql, self.tools.schema, semantic_contract, scoped_columns,
+                    fact_claims[0],
+                )
+                join_repair = _approved_join_repair(
+                    failed_sql, self.tools.schema, semantic_contract, scoped_columns,
+                    fact_claims[0],
+                )
+                filter_repair = _approved_filter_repair(
+                    failed_sql, self.tools.schema, semantic_contract, scoped_columns,
+                    fact_claims[0],
+                )
+            if (decision is not None and decision.action == "REPAIR"
+                    and not decision.requires_human_review and supported_claims and valid_citations
+                    and bool(set(decision.evidence_ids) & verified_ids)
+                    and len(replacements) == 1 and self.tools.remaining_seconds() > 0):
+                update = {
+                    "agent_action": "REPAIR", "diagnosis_code": "VERIFIED_FILTER_MAPPING",
+                    "diagnosis_summary": "A verified representation of the requested value exists.",
+                    "repair_instruction": "Apply the verified literal-only filter correction.",
+                    "repair_applicability": "SUPPORTED", "requires_human_review": False,
+                    "verified_replacement_sql": replacements.pop(),
+                }
+            elif filter_repair is not None:
+                update = {
+                    "agent_action": "REPAIR", "diagnosis_code": "VERIFIED_MANDATORY_FILTER_REPAIR",
+                    "diagnosis_summary": "The required KPI filter was missing.",
+                    "repair_instruction": "Apply the verified mandatory filter: " + filter_repair,
+                    "repair_applicability": "SUPPORTED",
+                    "verified_replacement_sql": filter_repair, "claims": fact_claims,
+                }
+            elif join_repair is not None:
+                update = {
+                    "agent_action": "REPAIR", "diagnosis_code": "VERIFIED_JOIN_REPAIR",
+                    "diagnosis_summary": "The join predicate differs from the required keys.",
+                    "repair_instruction": "Apply the verified join predicate: " + join_repair,
+                    "repair_applicability": "SUPPORTED",
+                    "verified_replacement_sql": join_repair, "claims": fact_claims,
+                }
+            elif metric_repair is not None:
+                update = {
+                    "agent_action": "REPAIR", "diagnosis_code": "VERIFIED_AGGREGATE_REPAIR",
+                    "diagnosis_summary": "The aggregate did not implement the approved metric.",
+                    "repair_instruction": "Apply the verified aggregate: " + metric_repair,
+                    "repair_applicability": "SUPPORTED",
+                    "verified_replacement_sql": metric_repair, "claims": fact_claims,
+                }
+            elif (decision is not None and decision.action == "INFORM" and supported_claims
+                  and valid_citations and fact_claims and not claims
+                  and not decision.requires_human_review and not decision.repair_instruction):
+                update = {
+                    "agent_action": "INFORM", "requires_human_review": False,
+                    "diagnosis_code": "VERIFIED_OBSERVATION",
+                    "diagnosis_summary": " ".join(claim.statement for claim in fact_claims)[:1000],
+                    "claims": fact_claims,
+                }
+            elif (decision is not None and decision.action == "INFORM" and supported_claims
+                  and valid_citations and absent is not None and not decision.requires_human_review
+                  and not decision.repair_instruction):
+                update = {
+                    "agent_action": "INFORM", "requires_human_review": False,
+                    "diagnosis_code": "REQUESTED_KEY_ABSENT",
+                    "diagnosis_summary": absent.statement, "claims": [absent],
+                }
+            elif (decision is not None and decision.action == "INFORM"
+                  and not decision.requires_human_review and not decision.claims
+                  and not decision.evidence_ids
+                  and not decision.repair_instruction and mode == "ZERO_RESULT"):
+                update = {
+                    "agent_action": "INFORM", "requires_human_review": False,
+                    "diagnosis_summary": "No rows matched the query; the cause was not verified.",
+                }
+            else:
+                update = {
+                    "agent_action": "ESCALATE", "requires_human_review": True,
+                    "diagnosis_summary": "Evidence did not establish a safe correction.",
+                }
+            model_entries = [item for item in ledger if item.kind == "MODEL"]
+            return trace.model_copy(update={
+                **update,
+                "usage": trace.usage.model_copy(update={
+                    "database_probe_count": self.tools.database_probe_count,
+                    "llm_calls": len(model_entries),
+                    "latency_ms": round((perf_counter() - started) * 1000),
+                    "token_usage": TokenUsage(
+                        input_tokens=sum(item.input_tokens or 0 for item in model_entries),
+                        output_tokens=sum(item.output_tokens or 0 for item in model_entries),
+                    ),
+                    "estimated_llm_cost_usd": None if model_entries else 0.0,
+                }),
+                "tool_calls": [*trace.tool_calls, *[
+                    RecoveryToolCall(tool=item.tool, purpose="Investigate a verified scope",
+                                     result_summary=item.source, evidence_id=item.evidence_id)
+                    for item in observations
+                ]][:6],
+                "evidence": [*trace.evidence, *[
+                    f"{item.evidence_id}: {item.tool} ({item.source})"
+                    for item in observations
+                ], *[
+                    f"Unverified collaboration advice; do not change requirements: {note}"
+                    for note in notes[:5]
+                ]][:20],
+                "call_ledger": [*trace.call_ledger, *ledger][:16],
+            })
 
         self.tools.begin_recovery()
-        category = _failure_category(mode, failure_code, failure_message)
-        if completer is None or model is None or category in {"provider", "safety"}:
-            return await fallback()
-        observations: list[dict[str, Any]] = []
-        calls: list[RecoveryToolCall] = []
-        total_usage = TokenUsage(input_tokens=0, output_tokens=0)
-        model_ledger: list[CallLedgerEntry] = []
-        attempted_model_calls = 0
-        started = perf_counter()
-
-        async def fallback_with_agent_usage() -> RecoveryTrace:
-            trace = await fallback()
-            agent_evidence = [
-                f"{item['evidence_id']} {item['tool']}: {item['result']}"
-                for item in observations
-            ]
-            return trace.model_copy(
-                update={
-                    "usage": trace.usage.model_copy(
-                        update={
-                            "llm_calls": attempted_model_calls,
-                            "token_usage": total_usage,
-                            "estimated_llm_cost_usd": (None if attempted_model_calls else 0.0),
-                            "database_probe_count": self.tools.database_probe_count,
-                            "latency_ms": round((perf_counter() - started) * 1_000),
-                        }
-                    ),
-                    "tool_calls": [*calls, *trace.tool_calls],
-                    "call_ledger": model_ledger,
-                    "evidence": [*agent_evidence, *trace.evidence],
-                }
-            )
-
-        try:
-            detailed = getattr(completer, "complete_detailed", None)
-            if not callable(detailed):
-                return await fallback()
-            for model_call in range(MAX_RECOVERY_MODEL_CALLS):
-                if progress:
-                    progress("recovery_reasoning")
-                prompt = _agent_recovery_prompt(
-                    question,
-                    failed_sql,
-                    failure_code,
-                    failure_message,
-                    allowed_tables,
-                    observations,
-                )
-                # Select the compatibility signature before calling. An internal
-                # provider TypeError is a failed call, never permission to retry
-                # with different arguments (or consume an unreported second call).
-                arguments_for_call: tuple[object, ...] = (provider, model, prompt)
-                call_signature = inspect.signature(detailed)
-                try:
-                    call_signature.bind(*arguments_for_call)
-                except TypeError:
-                    arguments_for_call = (model, prompt)
-                    call_signature.bind(*arguments_for_call)
-                if budget is not None:
-                    budget.claim("model")
-                attempted_model_calls += 1
-                call_started = perf_counter()
-                call_status: Literal["FAILED", "SUCCEEDED", "CANCELLED"] = "FAILED"
-                call_usage = TokenUsage()
-                try:
-                    raw, usage = await asyncio.wait_for(
-                        detailed(*arguments_for_call),
-                        timeout=max(0.001, min(
-                            self.tools.remaining_seconds(),
-                            budget.remaining() if budget else self.tools.remaining_seconds(),
-                        )),
-                    )
-                    call_usage = usage if isinstance(usage, TokenUsage) else TokenUsage()
-                    call_status = "SUCCEEDED"
-                except ModelError as exc:
-                    call_usage = exc.usage
-                    raise
-                except asyncio.CancelledError:
-                    call_status = "CANCELLED"
-                    raise
-                finally:
-                    model_ledger.append(CallLedgerEntry(
-                        component=f"recovery_reasoning_{attempted_model_calls}",
-                        kind="MODEL", status=call_status, task="recovery",
-                        provider=provider, requested_model=model,
-                        input_tokens=call_usage.input_tokens,
-                        output_tokens=call_usage.output_tokens,
-                        retry_count=call_usage.provider_retries,
-                        latency_ms=round((perf_counter() - call_started) * 1_000),
-                    ))
-                if isinstance(usage, TokenUsage):
-                    total_usage = TokenUsage(
-                        input_tokens=(total_usage.input_tokens or 0) + (usage.input_tokens or 0),
-                        output_tokens=(total_usage.output_tokens or 0) + (usage.output_tokens or 0),
-                        cache_read_tokens=(total_usage.cache_read_tokens or 0)
-                        + (usage.cache_read_tokens or 0),
-                        cache_creation_tokens=(total_usage.cache_creation_tokens or 0)
-                        + (usage.cache_creation_tokens or 0),
-                        provider_retries=total_usage.provider_retries + usage.provider_retries,
-                    )
-                payload = json.loads(_strip_json_fence(raw))
-                action = str(payload.get("action") or "").upper()
-                if action in {"REPAIR", "INFORM", "ESCALATE"}:
-                    if progress:
-                        progress("recovery_decision")
-                    diagnosis = str(payload.get("diagnosis") or "").strip()
-                    if not diagnosis:
-                        return await fallback_with_agent_usage()
-                    claims = _validated_claims(
-                        payload.get("claims"),
-                        observations,
-                        expected_db_id=self.tools.db_id,
-                        expected_schema_fingerprint=schema_fingerprint(self.tools.schema),
-                        require_tool_evidence=(
-                            category in {"data_grounding", "correctness"}
-                            and action in {"REPAIR", "INFORM"}
-                        ),
-                    )
-                    if action in {"REPAIR", "INFORM"} and not claims:
-                        return await fallback_with_agent_usage()
-                    applicability = "NOT_REQUESTED"
-                    ontology_metrics = []
-                    for claim in claims:
-                        if claim.claim_type != "METRIC_DEFINITION":
-                            continue
-                        for observation in observations:
-                            if observation["evidence_id"] not in claim.evidence_ids:
-                                continue
-                            for metric in observation.get("result", {}).get("metrics", []):
-                                if (metric.get("id") == claim.metric_id
-                                        and metric.get("formula") == claim.value
-                                        and metric.get("source_relation") == claim.table):
-                                    ontology_metrics.append(ApprovedMetricDefinition(
-                                        id=metric["id"], formula=metric["formula"],
-                                        source_relation=metric["source_relation"],
-                                        required_fields=metric.get("required_fields", []),
-                                        mandatory_filters=metric.get("mandatory_filters", []),
-                                        catalog_identity=metric.get("catalog_identity"),
-                                        catalog_version=metric.get("catalog_version"),
-                                    ))
-                    if action == "REPAIR" and any(
-                        claim.claim_type == "METRIC_DEFINITION" for claim in claims
-                    ):
-                        applicability = ("SUPPORTED" if ontology_repair_supported(
-                            failed_sql, claims, self.tools.schema) else "UNSUPPORTED")
-                        if applicability == "UNSUPPORTED":
-                            action = "ESCALATE"
-                            diagnosis = ("The approved definition is available, "
-                                         "but a safe correction "
-                                         "cannot be verified from the current evidence.")
-                            payload["repair_instruction"] = None
-                    base = RecoveryTrace(
-                        mode=mode,  # type: ignore[arg-type]
-                        failure_code=failure_code,
-                        failure_category=category,
-                    )
-                    return base.model_copy(
-                        update={
-                            "agent_diagnosis": diagnosis[:1_000],
-                            "agent_confidence": max(
-                                0.0, min(float(payload.get("confidence", 0.0)), 1.0)
-                            ),
-                            "agent_action": action,
-                            "repair_applicability": applicability,
-                            "ontology_metrics": ontology_metrics[:4],
-                            "repair_instruction": (
-                                str(payload.get("repair_instruction") or "")[:1_000] or None
-                            ),
-                            "diagnosis_summary": diagnosis[:1_000],
-                            "evidence": [
-                                f"failure-1 {failure_code}: {failure_message}",
-                                *[
-                                    f"{item['evidence_id']} {item['tool']}: {item['result']}"
-                                    for item in observations
-                                ],
-                            ],
-                            "claims": claims,
-                            "call_ledger": model_ledger,
-                            "tool_calls": calls,
-                            "requires_human_review": action == "ESCALATE",
-                            "usage": RecoveryUsage(
-                                llm_calls=model_call + 1,
-                                token_usage=total_usage,
-                                database_probe_count=self.tools.database_probe_count,
-                                latency_ms=round((perf_counter() - started) * 1_000),
-                                max_tool_calls=MAX_RECOVERY_TOOL_CALLS,
-                                max_database_probes=self.tools.max_database_probes,
-                                max_recovery_ms=round(self.tools.max_recovery_seconds * 1_000),
-                                budget_exhausted=self.tools.budget_exhausted,
-                                estimated_llm_cost_usd=None,
-                            ),
-                        }
-                    )
-                if action != "CALL_TOOL" or len(calls) >= MAX_RECOVERY_TOOL_CALLS:
-                    return await fallback_with_agent_usage()
-                tool = str(payload.get("tool") or "")
-                arguments = payload.get("arguments") or {}
-                if tool == "inspect_schema":
-                    if progress:
-                        progress("recovery_schema")
-                    requested_tables = [
-                        item
-                        for item in arguments.get("tables", allowed_tables)
-                        if item in allowed_tables
-                    ]
-                    result = self.tools.inspect_schema_rich(
-                        requested_tables, arguments.get("columns")
-                    )
-                elif tool == "inspect_values":
-                    if progress:
-                        progress("recovery_values")
-                    result = await asyncio.to_thread(
-                        self.tools.inspect_values,
-                        str(arguments.get("table") or ""),
-                        str(arguments.get("column") or ""),
-                        str(arguments.get("value") or arguments.get("search") or ""),
-                        allowed_tables=allowed_tables,
-                        mode=str(arguments.get("mode") or "EXACT"),
-                    )
-                elif tool == "query_database":
-                    if progress:
-                        progress("recovery_probe")
-                    result = await asyncio.to_thread(
-                        self.tools.query_database,
-                        str(arguments.get("sql") or ""),
-                        allowed_tables=allowed_tables,
-                    )
-                elif tool == "query_ontology" and ontology_recovery_allowed(failure_code):
-                    result = await asyncio.wait_for(asyncio.to_thread(
-                        self.tools.query_ontology, str(arguments.get("query") or question),
-                        allowed_tables=allowed_tables),
-                        timeout=max(.01, self.tools.remaining_seconds()))
-                else:
-                    return await fallback_with_agent_usage()
-                purpose = str(payload.get("purpose") or "Gather verified recovery evidence.")
-                evidence_id = f"observation-{len(observations) + 1}"
-                observations.append(
-                    {"evidence_id": evidence_id, "tool": tool, "result": result}
-                )
-                calls.append(
-                    RecoveryToolCall(
-                        tool=tool,
-                        purpose=purpose[:500],
-                        result_summary=f"Returned bounded {tool} evidence.",
-                        evidence_id=evidence_id,
-                    )
-                )
-                absent_key = _verified_absent_requested_key(
-                    question, failed_sql, self.tools.schema, tool, result
-                ) if mode == "ZERO_RESULT" else None
-                if absent_key is not None:
-                    table, column, value = absent_key
-                    diagnosis = (
-                        f"Customer ID {value} is not in the {table} table."
-                        if column.casefold() == "customerid"
-                        else f"{column} {value} is not in the {table} table."
-                    )
-                    if progress:
-                        progress("recovery_decision")
-                    return RecoveryTrace(
-                        mode="ZERO_RESULT",
-                        failure_code=failure_code,
-                        failure_category=category,
-                        diagnosis_code="REQUESTED_KEY_ABSENT",
-                        diagnosis_summary=diagnosis,
-                        agent_diagnosis=diagnosis,
-                        agent_confidence=1.0,
-                        agent_action="INFORM",
-                        claims=[RecoveryClaim(
-                            claim_type="VALUE_ABSENT", statement=diagnosis,
-                            evidence_ids=[evidence_id], table=table,
-                            column=column, value=value,
-                        )],
-                        call_ledger=model_ledger,
-                        tool_calls=calls,
-                        evidence=[
-                            f"failure-1 {failure_code}: {failure_message}",
-                            f"{evidence_id} {tool}: {result}",
-                        ],
-                        usage=RecoveryUsage(
-                            llm_calls=attempted_model_calls,
-                            token_usage=total_usage,
-                            database_probe_count=self.tools.database_probe_count,
-                            latency_ms=round((perf_counter() - started) * 1_000),
-                            max_tool_calls=MAX_RECOVERY_TOOL_CALLS,
-                            max_database_probes=self.tools.max_database_probes,
-                            max_recovery_ms=round(self.tools.max_recovery_seconds * 1_000),
-                            budget_exhausted=self.tools.budget_exhausted,
-                            estimated_llm_cost_usd=None,
-                        ),
-                    )
-        except json.JSONDecodeError:
-            if model_ledger:
-                model_ledger[-1] = model_ledger[-1].model_copy(update={
-                    "status": "FAILED", "validation_issues": ["RECOVERY_RESPONSE_INVALID_JSON"],
-                })
-            return await fallback_with_agent_usage()
-        except ModelError as exc:
-            total_usage = TokenUsage(
-                input_tokens=(total_usage.input_tokens or 0) + (exc.usage.input_tokens or 0),
-                output_tokens=(total_usage.output_tokens or 0) + (exc.usage.output_tokens or 0),
-                cache_read_tokens=(total_usage.cache_read_tokens or 0)
-                + (exc.usage.cache_read_tokens or 0),
-                cache_creation_tokens=(total_usage.cache_creation_tokens or 0)
-                + (exc.usage.cache_creation_tokens or 0),
-                provider_retries=total_usage.provider_retries + exc.usage.provider_retries,
-            )
-            return await fallback_with_agent_usage()
-        except Exception:
-            return await fallback_with_agent_usage()
-        return await fallback_with_agent_usage()
+        return await diagnose_and_collaborate()
 
     def _classify(self, state: RecoveryState) -> dict[str, Any]:
         return {
@@ -1014,71 +1679,6 @@ def ontology_recovery_allowed(failure_code: str) -> bool:
                     ("SEMANTIC", "METRIC", "JOIN", "CORRECTNESS", "GRAIN"))
             and not any(term in failure_code.upper() for term in
                         ("SYNTAX", "PARSE", "SAFETY", "PROVIDER", "TIMEOUT")))
-
-
-def _agent_recovery_prompt(
-    question: str,
-    failed_sql: str,
-    failure_code: str,
-    failure_message: str,
-    allowed_tables: list[str],
-    observations: list[dict[str, Any]],
-) -> str:
-    ontology_instruction = (
-        'Optional tool: {"action":"CALL_TOOL","tool":"query_ontology",'
-        '"arguments":{"query":"metric or relationship"},"purpose":"semantic lookup"}. '
-        'Only current approved metrics can support METRIC_DEFINITION claims; include exact '
-        'metric_id, table=source_relation, value=formula and observation evidence IDs. '
-        'Concept suggestions cannot authorize automatic repair.'
-        if ontology_recovery_allowed(failure_code) else "")
-    return f"""You are one bounded Text-to-SQL recovery agent.
-{ontology_instruction}
-Return one JSON object only, using one of these shapes:
-{{"action":"CALL_TOOL","tool":"inspect_schema","arguments":{{"tables":["name"],
-"columns":{{"name":["column"]}}}},"purpose":"short reason"}}
-{{"action":"CALL_TOOL","tool":"inspect_values","arguments":{{"table":"name",
-"column":"name","value":"literal","mode":"EXACT"}},"purpose":"short reason"}}
-{{"action":"CALL_TOOL","tool":"query_database","arguments":{{"sql":"SELECT ..."}},
-"purpose":"short reason"}}
-{{"action":"INFORM","diagnosis":"plain-language fact","confidence":0.0,
-"claims":[{{"claim_type":"VALUE_ABSENT","statement":"verified fact",
-"table":"name","column":"name","value":"literal",
-"evidence_ids":["observation-1"]}}]}}
-{{"action":"REPAIR","diagnosis":"plain-language cause","confidence":0.0,
-"repair_instruction":"focused instruction for the SQL generator",
-"claims":[{{"claim_type":"FILTER_MISMATCH","statement":"verified cause",
-"evidence_ids":["observation-1"]}}]}}
-{{"action":"ESCALATE","diagnosis":"plain-language uncertainty","confidence":0.0}}
-
-Rules:
-- Use inspect_schema for types, grain, keys, relationships, NULLs and temporal coverage.
-- Schema/profile examples are advisory and cannot prove that a filter value exists or is absent.
-- Use inspect_values mode EXACT to prove existence or absence. SEARCH only discovers candidates
-  and cannot support VALUE_EXISTS, VALUE_ABSENT or FILTER_MISMATCH claims.
-- Use query_database only for narrow analytical probes that inspect_values cannot answer.
-- Prefer one tool at a time and stop as soon as evidence is sufficient.
-- The original failure has evidence ID failure-1. Every tool result has its own observation-N ID.
-- INFORM and REPAIR must include typed claims. Every claim must cite compatible evidence IDs.
-- VALUE_EXISTS and VALUE_ABSENT claims must include table, column and value fields identical to an
-  EXACT inspect_values observation whose exact_match result supports the claim.
-- For data-grounding or correctness decisions, every claim must cite at least one observation-N
-  produced by a tool. Profile examples and the failure message alone are not sufficient.
-- Before a final action, check every independent explicit filter that could explain an empty or
-  NULL result. Report all confirmed issues, not only the first one discovered.
-- For temporal filters, inspect the date format and coverage. For identifier and categorical
-  filters, verify whether the requested value exists. Distinguish an individually invalid filter
-  from a valid set of filters whose combination has no rows.
-- Never silently change an explicit value or date and never expose chain-of-thought.
-- Final diagnosis must be at most three short sentences for a non-technical stakeholder.
-- Separate verified facts from uncertainty. Do not call a value a typo unless you say you cannot
-  determine the intended replacement.
-
-Question: {question}
-Failure: {failure_code}: {failure_message}
-SQL: {failed_sql or "No SQL was produced."}
-Allowed tables: {json.dumps(allowed_tables)}
-Tool observations: {json.dumps(observations, default=str)[:12_000]}
-"""
 
 
 def _validated_claims(

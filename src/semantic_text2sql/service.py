@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 from collections.abc import Callable, Mapping
@@ -45,6 +44,7 @@ from semantic_text2sql.ontology import LocalOntologyAdapter
 from semantic_text2sql.postgres import PostgresRegistry
 from semantic_text2sql.profiling import ProfileStore
 from semantic_text2sql.recovery import RecoveryCoordinator, RecoveryTools, recovery_feedback
+from semantic_text2sql.resources import run_blocking
 from semantic_text2sql.runtime import RequestBudget, RequestBudgetExceeded
 from semantic_text2sql.semantic_catalog import SemanticCatalogStore
 from semantic_text2sql.semantic_graph import SemanticGraphStore, compile_graph, graph_identity
@@ -112,6 +112,7 @@ class TextToSQLService:
         previous_intent: SemanticContract | None = None,
         previous_sql: str | None = None,
         previous_approved_tables: list[str] | None = None,
+        previous_authorized_columns: dict[str, set[str]] | None = None,
         optimization_required: bool = False,
         correctness_review: bool = False,
         progress: Callable[[str], None] | None = None,
@@ -126,10 +127,10 @@ class TextToSQLService:
         if progress:
             progress("retrieval")
         database = self._database(db_id)
-        schema = await budget.wait(asyncio.to_thread(database.inspect, db_id), kind="database")
+        schema = await budget.wait(run_blocking(database.inspect, db_id), kind="database")
         dialect = schema.dialect
         database_profile = await budget.wait(
-            asyncio.to_thread(self.profiles.load, dialect, db_id), kind="work"
+            run_blocking(self.profiles.load, dialect, db_id), kind="work"
         )
         ontology = (LocalOntologyAdapter(schema, database_profile, self.semantic_catalogs,
                                          self.graph_store, self.glossaries)
@@ -146,6 +147,17 @@ class TextToSQLService:
                 failure_message="User requested evidence-based correctness verification.",
                 allowed_tables=previous_approved_tables or [table.name for table in schema.tables],
                 mode="CORRECTNESS",
+                semantic_contract=semantic_contract,
+                specialist_columns={
+                    table.name.casefold(): {
+                        column.name.casefold() for column in table.columns
+                        if column.name.casefold() in
+                        (previous_authorized_columns or {}).get(table.name.casefold(), set())
+                    }
+                    for table in schema.tables
+                    if previous_approved_tables and table.name in previous_approved_tables
+                },
+                glossary=self.glossaries.load(db_id),
                 progress=progress,
                 completer=self.agent.model,
                 provider=os.environ.get("TEXT2SQL_RECOVERY_PROVIDER") or provider,
@@ -268,7 +280,7 @@ class TextToSQLService:
                 "kpi_grounding": pin,
             } if pin else {})
             planner_schema, retrieval_selection, retrieval_trace = await budget.wait(
-                asyncio.to_thread(
+                run_blocking(
                     self.retriever.retrieve,
                     question,
                     retrieval_evidence,
@@ -320,17 +332,17 @@ class TextToSQLService:
         if graph_enabled and (self.graph_store or (kpi_first and metric_facts)):
             graph_started = perf_counter()
             graph_store = self.graph_store
-            snapshot = await budget.wait(asyncio.to_thread(lambda: graph_store.load(
+            snapshot = await budget.wait(run_blocking(lambda: graph_store.load(
                 db_id, identity=graph_identity(schema, catalog, database_profile,
                                                glossary))), kind="work") if graph_store else None
             if snapshot is None and kpi_first and metric_facts:
-                snapshot = await budget.wait(asyncio.to_thread(
+                snapshot = await budget.wait(run_blocking(
                     compile_graph, schema, catalog, database_profile, glossary), kind="work")
                 if graph_store:
-                    await budget.wait(asyncio.to_thread(graph_store.remember, snapshot),
+                    await budget.wait(run_blocking(graph_store.remember, snapshot),
                                       kind="work")
             if snapshot:
-                resolution = await budget.wait(asyncio.to_thread(resolve_joins,
+                resolution = await budget.wait(run_blocking(resolve_joins,
                     list(dict.fromkeys([*context_request.tables, *[item.source_relation
                         for item in contract.approved_metrics]])), schema, snapshot=snapshot,
                     compiled_network=(graph_store.network(db_id, identity=snapshot.identity)
@@ -533,6 +545,17 @@ class TextToSQLService:
                 ),
                 allowed_tables=proposed_tables,
                 mode=review_mode,
+                semantic_contract=contract,
+                existing_context={
+                    "row_count": generated.row_count, "columns": generated.columns,
+                    "truncated": generated.truncated,
+                },
+                specialist_columns={
+                    table.casefold(): {column.casefold() for column in info.get("columns", {})}
+                    for table, info in (generated.model_context or {}).get("tables", {}).items()
+                    if table in proposed_tables
+                },
+                glossary=self.glossaries.load(db_id),
                 progress=progress,
                 completer=self.agent.model,
                 provider=os.environ.get("TEXT2SQL_RECOVERY_PROVIDER") or provider,
@@ -560,6 +583,8 @@ class TextToSQLService:
                     }
                 )
                 try:
+                    repair_request._verified_replacement_sql = review_trace.verified_replacement_sql
+                    await budget.reserve("repair")
                     repaired = await budget.wait(
                         self.agent.generate(repair_request, progress=progress, budget=budget),
                         kind="work",
@@ -663,6 +688,8 @@ class TextToSQLService:
             for attempt in generated.attempts
             if attempt.validation_latency_ms is not None
         )
+        for attempt in generated.attempts:
+            call_ledger.extend(attempt.collaboration_ledger)
         if generated.recovery and generated.recovery.call_ledger:
             call_ledger.extend(generated.recovery.call_ledger)
         elif generated.recovery and generated.recovery.usage.llm_calls:

@@ -10,6 +10,7 @@ from typing import Any
 
 import psycopg
 from psycopg import Connection
+from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout
 
 from semantic_text2sql.database import DatabaseError, _json_row
 from semantic_text2sql.dialects import DatabaseDialect
@@ -20,11 +21,49 @@ from semantic_text2sql.models import (
     TableInfo,
     ValidationResult,
 )
+from semantic_text2sql.runtime import remaining_timeout
+
+
+def _reset_analytical(connection: Connection[Any]) -> None:
+    # DISCARD ALL must run outside a transaction; it also releases session locks,
+    # resets configuration/search_path and removes session-owned temporary objects.
+    connection.autocommit = True
+    try:
+        connection.execute("DISCARD ALL")
+    finally:
+        connection.autocommit = False
 
 
 class PostgresRegistry:
     def __init__(self, databases: dict[str, str]) -> None:
         self.databases = dict(databases)
+        self._pools: dict[str, ConnectionPool[Connection[Any]]] = {}
+        self._pool_timeout = 5.0
+        self._pool_enabled = False
+
+    def open(self, *, maximum: int, timeout: float) -> None:
+        self._pool_enabled = True
+        self._pool_timeout = timeout
+        try:
+            for identity, dsn in self.databases.items():
+                pool = ConnectionPool(
+                    dsn, min_size=0, max_size=maximum, timeout=timeout,
+                    max_waiting=maximum * 2, open=False, reset=_reset_analytical,
+                    kwargs={"connect_timeout": 5, "prepare_threshold": None},
+                )
+                self._pools[identity] = pool
+                pool.open()
+        except BaseException:
+            self.close()
+            raise
+
+    def pool_stats(self) -> dict[str, dict[str, int]]:
+        return {key: pool.get_stats() for key, pool in self._pools.items()}
+
+    def close(self) -> None:
+        for pool in self._pools.values():
+            pool.close()
+        self._pools.clear()
 
     def configured_ids(self) -> list[str]:
         return sorted(self.databases)
@@ -44,15 +83,31 @@ class PostgresRegistry:
 
     @contextmanager
     def connect(self, db_id: str) -> Iterator[Connection[Any]]:
+        dsn = self._dsn(db_id)
+        timeout = remaining_timeout(self._pool_timeout)
+        if timeout <= 0:
+            raise DatabaseError("POSTGRES_POOL_TIMEOUT", "The database deadline elapsed.")
+        pool = self._pools.get(db_id)
+        if pool is None and self._pool_enabled:
+            raise DatabaseError("POSTGRES_POOL_CLOSED", "The database pool is unavailable.")
         try:
-            with psycopg.connect(self._dsn(db_id), autocommit=False) as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute("SET TRANSACTION READ ONLY")
-                    cursor.execute("SET LOCAL statement_timeout = '5s'")
-                    cursor.execute("SET LOCAL lock_timeout = '1s'")
-                    cursor.execute("SET LOCAL idle_in_transaction_session_timeout = '10s'")
-                yield connection
-                connection.rollback()
+            owned = (
+                pool.connection(timeout=timeout) if pool is not None
+                else psycopg.connect(dsn, autocommit=False, connect_timeout=5)
+            )
+            with owned as connection:
+                try:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET TRANSACTION READ ONLY")
+                        cursor.execute("SELECT set_config('statement_timeout', %s, true)",
+                                       (_statement_timeout(5),))
+                        cursor.execute("SET LOCAL lock_timeout = '1s'")
+                        cursor.execute("SET LOCAL idle_in_transaction_session_timeout = '10s'")
+                    yield connection
+                finally:
+                    connection.rollback()
+        except (PoolTimeout, PoolClosed) as exc:
+            raise DatabaseError("POSTGRES_POOL_TIMEOUT", "Database capacity unavailable.") from exc
         except psycopg.Error as exc:
             raise DatabaseError("POSTGRES_CONNECTION_FAILED", str(exc)) from exc
 
@@ -175,9 +230,9 @@ class PostgresRegistry:
     ) -> tuple[list[str], list[list[Any]], bool]:
         try:
             with self.connect(db_id) as connection, connection.cursor() as cursor:
-                timeout_ms = max(1, min(round(timeout_seconds * 1_000), 5_000))
                 cursor.execute(
-                    "SELECT set_config('statement_timeout', %s, true)", (f"{timeout_ms}ms",)
+                    "SELECT set_config('statement_timeout', %s, true)",
+                    (_statement_timeout(timeout_seconds),),
                 )
                 if parameters:
                     cursor.execute(sql, parameters)
@@ -188,6 +243,10 @@ class PostgresRegistry:
         except (psycopg.Error, DatabaseError) as exc:
             raise DatabaseError("SQL_EXECUTION_FAILED", str(exc)) from exc
         return columns, [_json_row(row) for row in rows[:max_rows]], len(rows) > max_rows
+
+
+def _statement_timeout(configured: float) -> str:
+    return f"{max(1, min(round(remaining_timeout(configured) * 1000), 5000))}ms"
 
 
 def postgres_databases_from_environment() -> dict[str, str]:

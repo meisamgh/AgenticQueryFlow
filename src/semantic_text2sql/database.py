@@ -200,7 +200,12 @@ class DatabaseRegistry:
         timeout_seconds: float = 5.0,
         parameters: tuple[Any, ...] = (),
     ) -> tuple[list[str], list[list[Any]], bool]:
-        deadline = monotonic() + timeout_seconds
+        from semantic_text2sql.runtime import remaining_timeout
+
+        timeout = remaining_timeout(timeout_seconds)
+        if timeout <= 0:
+            raise DatabaseError("SQL_EXECUTION_FAILED", "The query deadline elapsed.")
+        deadline = monotonic() + timeout
         with closing(self.connect(db_id)) as connection:
             connection.set_progress_handler(lambda: 1 if monotonic() > deadline else 0, 1_000)
             try:
